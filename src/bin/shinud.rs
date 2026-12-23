@@ -13298,8 +13298,7 @@ esac
         assert!(default.get("ckpts").is_none());
 
         eprintln!(
-            "60-ckpt benchmark: include_ckpts=true {:?}, include_ckpts=false {:?}",
-            full_elapsed, default_elapsed
+            "60-ckpt benchmark: include_ckpts=true {full_elapsed:?}, include_ckpts=false {default_elapsed:?}"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

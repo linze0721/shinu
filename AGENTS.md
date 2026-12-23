@@ -130,6 +130,27 @@ cargo clippy --all-targets           # check for lint issues against workspace p
 cargo fmt --check                    # check formatting
 ```
 
+### Release Build & Verification
+To reproduce the release workflow (`.github/workflows/release.yml`) locally before tagging a release:
+
+```sh
+# 1. Build all workspace release binaries (shinu, shinud, shinu-vsock, shinu-mcp)
+cargo build --release --workspace
+
+# 2. Build the static musl guest helper (requires musl-tools and the musl rustup target)
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p shinu-vm --bin shinu-snapshot-agent
+
+# 3. Verify static ELF linkage and READY-1 capability contract (matching packaging/install.sh)
+LC_ALL=C file -b target/x86_64-unknown-linux-musl/release/shinu-snapshot-agent
+timeout 5 target/x86_64-unknown-linux-musl/release/shinu-snapshot-agent --capabilities
+
+# 4. Run the hermetic installer identity and artifact-inspection matrix
+sh packaging/install-test.sh
+```
+
+Tag pushes matching `v*.*.*` trigger `.github/workflows/release.yml` to build, verify, archive (`shinu-<version>-<target>.tar.gz`), generate `SHA256SUMS`, attach `actions/attest-build-provenance` attestations, and publish a GitHub Release. Manual `workflow_dispatch` runs execute the full build, verification, archive, and checksum steps as a dry-run without publishing a release.
+
 ### Compiler Lints Baseline
 The workspace enforces a strict Clippy posture defined in the root `Cargo.toml`. `clippy::all` is set to `deny`, while `pedantic` and `nursery` are set to `warn`. An allow-list with explicit hit counts acts as a pinned baseline (e.g. `missing_errors_doc = "allow"` annotated with 91 hits, `unreadable_literal = "allow"` annotated with 72 hits) to keep compilation warnings clean without forcing immediate refactoring.
 

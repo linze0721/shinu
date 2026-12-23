@@ -2760,6 +2760,7 @@ mod reclaim_tests {
     use shinu_core::{space_image, vm_dir};
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
     use uuid::Uuid;
 
     #[test]
@@ -2821,7 +2822,7 @@ mod reclaim_tests {
         let stopped = sweep_idle(&root, &vm_config, &config, |_| lock.clone())
             .expect("sweep ignores reclaim errors");
 
-        assert!(stopped.is_empty());
+        assert_eq!(stopped, Vec::<PathBuf>::new());
         std::fs::remove_dir_all(root).expect("test fixture cleanup");
     }
 
@@ -2860,11 +2861,9 @@ mod reclaim_tests {
         let result = receive.recv_timeout(std::time::Duration::from_secs(1));
         drop(guard);
         worker.join().expect("sweep worker");
-        assert!(
-            result
-                .expect("busy space must be skipped")
-                .expect("sweep")
-                .is_empty()
+        assert_eq!(
+            result.expect("busy space must be skipped").expect("sweep"),
+            Vec::<PathBuf>::new()
         );
         std::fs::remove_dir_all(root).expect("fixture cleanup");
     }

@@ -8656,7 +8656,10 @@ mod tests {
                 assert!(
                     matches!(result, Err(shinu::Error::Invalid(message)) if message.contains("SSH key") && message.contains("unavailable"))
                 );
-                assert!(super::snapshot(&db, &registry).unwrap().spaces.is_empty());
+                assert_eq!(
+                    super::snapshot(&db, &registry).unwrap().spaces,
+                    Vec::<Space>::new()
+                );
             }
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -9020,7 +9023,10 @@ esac
                 .iter()
                 .all(|space| space.name == "other-project")
         );
-        assert!(super::network_members(&state, "project-a", None).is_empty());
+        assert_eq!(
+            super::network_members(&state, "project-a", None),
+            Vec::<Space>::new()
+        );
     }
 
     fn test_limits() -> &'static Limits {
@@ -9681,7 +9687,7 @@ esac
         assert_eq!(child_exported.status.code(), Some(0));
         let child_env = run(&session, &["sh", "-c", "printf '%s' \"$SHINU_CHILD_TEST\""]);
         assert_eq!(child_env.status.code(), Some(0));
-        assert!(child_env.stdout.is_empty());
+        assert_eq!(child_env.stdout, b"");
         let echoed = run_with_stdin(&session, &["cat"], b"session input\n");
         assert_eq!(echoed.status.code(), Some(0));
         assert_eq!(echoed.stdout, b"session input\n");
@@ -10004,7 +10010,10 @@ esac
             result.is_ok(),
             "post-grace cleanup should not fail: {result:?}"
         );
-        assert!(super::snapshot(&db, &registry).unwrap().spaces.is_empty());
+        assert_eq!(
+            super::snapshot(&db, &registry).unwrap().spaces,
+            Vec::<Space>::new()
+        );
         assert!(
             !source_dir.exists(),
             "mutable source VM assets must be deleted"

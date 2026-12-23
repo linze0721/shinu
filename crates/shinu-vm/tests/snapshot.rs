@@ -326,20 +326,32 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
             )
             .unwrap();
             std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let output = Command::new(executable)
-                .args([
-                    "--exact",
-                    "missing_or_failed_worker_falls_back_to_ssh_and_requires_success",
-                ])
-                .env(CHILD, &guest.dir)
-                .env("EXPECT_SUCCESS", if succeeds { "yes" } else { "no" })
-                .env("ATTEMPTS", guest.dir.join("attempts"))
-                .env(
-                    "PATH",
-                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-                )
-                .output()
-                .unwrap();
+            let mut attempts = 0;
+            let output = loop {
+                match Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "missing_or_failed_worker_falls_back_to_ssh_and_requires_success",
+                    ])
+                    .env(CHILD, &guest.dir)
+                    .env("EXPECT_SUCCESS", if succeeds { "yes" } else { "no" })
+                    .env("ATTEMPTS", guest.dir.join("attempts"))
+                    .env(
+                        "PATH",
+                        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                    )
+                    .output()
+                {
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            && attempts < 10 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    result => break result.unwrap(),
+                }
+            };
             assert!(
                 output.status.success(),
                 "{} {}",

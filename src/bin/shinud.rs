@@ -12960,4 +12960,71 @@ esac
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn embedded_console_html_exposes_skip_target_main_landmark_and_auth_heading() {
+        assert!(
+            super::APP_HTML.contains(r##"<a class="skip-link sr-only" href="#console-content">"##)
+        );
+        assert!(
+            super::APP_HTML
+                .contains(r#"<main class="content" id="console-content" tabindex="-1">"#)
+        );
+        assert!(super::APP_HTML.contains("</main>"));
+        assert_eq!(super::APP_HTML.matches("<main ").count(), 1);
+        let nav_pos = super::APP_HTML
+            .find(r#"<nav class="sidemenu""#)
+            .expect("sidemenu nav");
+        let main_pos = super::APP_HTML
+            .find(r#"<main class="content" id="console-content" tabindex="-1">"#)
+            .expect("console main landmark");
+        assert!(
+            nav_pos < main_pos,
+            "sidemenu navigation must remain outside <main>"
+        );
+
+        assert!(super::AUTH_HTML.contains(r#"<main class="auth-wrap">"#));
+        assert!(
+            super::AUTH_HTML
+                .contains(r#"<h1 class="brand">shinu<span class="brand-accent">.</span></h1>"#)
+        );
+        assert_eq!(super::AUTH_HTML.matches("<h1").count(), 1);
+    }
+
+    #[test]
+    fn embedded_console_css_resets_skip_link_clipping_and_mouse_focus_ring() {
+        let focus_block_start = super::APP_CSS
+            .find(".skip-link:focus,\n.skip-link:focus-visible {")
+            .expect("skip-link focus selectors");
+        let focus_block_end = super::APP_CSS[focus_block_start..]
+            .find('}')
+            .map(|offset| focus_block_start + offset)
+            .expect("skip-link focus rule closing brace");
+        let focus_block = &super::APP_CSS[focus_block_start..=focus_block_end];
+        for declaration in [
+            "width: auto;",
+            "height: auto;",
+            "margin: 0;",
+            "overflow: visible;",
+            "clip: auto;",
+            "clip-path: none;",
+            "white-space: normal;",
+            "transform: none;",
+            "outline: 2px solid var(--jade-600);",
+        ] {
+            assert!(
+                focus_block.contains(declaration),
+                "skip-link focus rule missing `{declaration}`"
+            );
+        }
+
+        let main_focus_start = super::APP_CSS
+            .find("#console-content:focus:not(:focus-visible) {")
+            .expect("console-content mouse focus rule");
+        let main_focus_end = super::APP_CSS[main_focus_start..]
+            .find('}')
+            .map(|offset| main_focus_start + offset)
+            .expect("console-content mouse focus rule closing brace");
+        assert!(super::APP_CSS[main_focus_start..=main_focus_end].contains("outline: none;"));
+    }
 }

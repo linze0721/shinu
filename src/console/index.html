@@ -45,7 +45,7 @@ if (location.protocol === 'file:') {
       <button type="button" class="menu-item" data-view="quota" aria-pressed="false">Quota &amp; usage</button>
     </nav>
 
-    <div class="content" id="console-content">
+    <main class="content" id="console-content" tabindex="-1">
       <div id="notice-area" aria-live="polite"></div>
 
       <section class="panel" id="spaces-panel" aria-label="Spaces">
@@ -105,7 +105,7 @@ if (location.protocol === 'file:') {
         </div>
         <p class="usage-line" id="usage-line"></p>
       </section>
-    </div>
+    </main>
   </div>
 
   <footer class="footer">shinu console</footer>

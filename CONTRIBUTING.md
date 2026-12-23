@@ -11,12 +11,27 @@ cargo build --release
 
 ## Local gates
 
-Before opening a pull request, run all three gates:
+Enable the repo-tracked Git hooks once after cloning so commits run fast formatting, lint, and shell syntax checks and pushes run the full suite:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets
-cargo test --workspace
+git config core.hooksPath .githooks
+```
+
+- `.githooks/pre-commit` runs `scripts/check.sh --fast` (shell syntax checks on `packaging/*.sh` and `scripts/*.sh`, formatting, and strict workspace Clippy).
+- `.githooks/pre-push` runs `scripts/check.sh` (the full local gate matching CI).
+
+Before opening a pull request, run the shared check script:
+
+```sh
+scripts/check.sh
+```
+
+Or run the exact CI-matching Cargo gates individually:
+
+```sh
+cargo fmt --all --check
+RUSTFLAGS="-D warnings" cargo clippy --all-targets --workspace
+RUSTFLAGS="-D warnings" cargo test --workspace
 ```
 
 The suite currently contains 314 tests across 20 suites (see [`AGENTS.md`](AGENTS.md), Testing & QA). CI runs the same gates on pushes and pull requests; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).

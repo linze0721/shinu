@@ -176,7 +176,15 @@ code {
   box-shadow: var(--shadow-rest);
 }
 
+.skip-link:focus,
 .skip-link:focus-visible {
+  width: auto;
+  height: auto;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  white-space: normal;
   transform: none;
   outline: 2px solid var(--jade-600);
   outline-offset: 3px;
@@ -441,6 +449,10 @@ input::placeholder {
 
 .content {
   min-width: 0;
+}
+
+#console-content:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .footer {

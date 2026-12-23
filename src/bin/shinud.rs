@@ -3872,6 +3872,30 @@ struct DiffSpec {
     limit: usize,
 }
 
+enum DiffSource {
+    Space(Uuid),
+    Ckpt(Uuid),
+}
+
+fn resolve_diff_source(
+    ctx: &Ctx<'_>,
+    state: &State,
+    source: &str,
+    project: &str,
+) -> shinu::Result<DiffSource> {
+    match shinu::find(state, source, project) {
+        Ok(space) => Ok(DiffSource::Space(space.id)),
+        Err(space_error) => {
+            if !state::is_ckpt_prefix_candidate(source) {
+                return Err(space_error);
+            }
+            let ckpt_id = resolve_ckpt_id(ctx.db, source, project)?;
+            shinu::find_ckpt(state, ckpt_id, project)?;
+            Ok(DiffSource::Ckpt(ckpt_id))
+        }
+    }
+}
+
 fn diff_space(ctx: &Ctx<'_>, project: &str, spec: DiffSpec) -> shinu::Result<Value> {
     let state = snapshot(ctx.db, ctx.registry)?;
     let mut temporary_images = Vec::new();
@@ -3888,25 +3912,29 @@ fn diff_space(ctx: &Ctx<'_>, project: &str, spec: DiffSpec) -> shinu::Result<Val
                 (checkpoint_image(from)?, checkpoint_image(to)?)
             }
             (Some(from), None) => {
-                let space = shinu::find(&state, &spec.space, project)?;
+                let source = resolve_diff_source(ctx, &state, &spec.space, project)?;
                 shinu::find_ckpt(&state, from, project)?;
-                (
-                    checkpoint_image(from)?,
-                    shinu::space_image(ctx.root, space.id),
-                )
+                match source {
+                    DiffSource::Space(space_id) => (
+                        checkpoint_image(from)?,
+                        shinu::space_image(ctx.root, space_id),
+                    ),
+                    DiffSource::Ckpt(source_id) => {
+                        (checkpoint_image(source_id)?, checkpoint_image(from)?)
+                    }
+                }
             }
             (None, Some(to)) => {
-                if let Ok(from) = spec.space.parse::<Uuid>() {
-                    shinu::find_ckpt(&state, from, project)?;
-                    shinu::find_ckpt(&state, to, project)?;
-                    (checkpoint_image(from)?, checkpoint_image(to)?)
-                } else {
-                    let space = shinu::find(&state, &spec.space, project)?;
-                    shinu::find_ckpt(&state, to, project)?;
-                    (
-                        shinu::space_image(ctx.root, space.id),
+                let source = resolve_diff_source(ctx, &state, &spec.space, project)?;
+                shinu::find_ckpt(&state, to, project)?;
+                match source {
+                    DiffSource::Space(space_id) => (
+                        shinu::space_image(ctx.root, space_id),
                         checkpoint_image(to)?,
-                    )
+                    ),
+                    DiffSource::Ckpt(from_id) => {
+                        (checkpoint_image(from_id)?, checkpoint_image(to)?)
+                    }
                 }
             }
             (None, None) => {
@@ -4811,7 +4839,16 @@ fn usage_query(path: &str) -> shinu::Result<(Option<i64>, Option<i64>)> {
     }
     Ok((from, to))
 }
-fn diff_request(path: &str, space: String) -> shinu::Result<Req> {
+fn resolve_ckpt_id(db: &Mutex<Connection>, value: &str, project: &str) -> shinu::Result<Uuid> {
+    state::resolve_ckpt_id(&lock_db(db), value, project)
+}
+
+fn diff_request(
+    path: &str,
+    space: String,
+    db: &Mutex<Connection>,
+    project: &str,
+) -> shinu::Result<Req> {
     let mut from = None;
     let mut to = None;
     let mut all = false;
@@ -4833,13 +4870,13 @@ fn diff_request(path: &str, space: String) -> shinu::Result<Req> {
                             "duplicate diff query key: from".into(),
                         ));
                     }
-                    from = Some(parse_diff_commit(&key, &value)?);
+                    from = Some(parse_diff_commit(&key, &value, db, project)?);
                 }
                 "to" => {
                     if to.is_some() {
                         return Err(shinu::Error::Invalid("duplicate diff query key: to".into()));
                     }
-                    to = Some(parse_diff_commit(&key, &value)?);
+                    to = Some(parse_diff_commit(&key, &value, db, project)?);
                 }
                 "all" => {
                     all = match value.as_str() {
@@ -4875,9 +4912,17 @@ fn diff_request(path: &str, space: String) -> shinu::Result<Req> {
     })
 }
 
-fn parse_diff_commit(key: &str, value: &str) -> shinu::Result<Uuid> {
-    Uuid::parse_str(value).map_err(|error| {
-        shinu::Error::Invalid(format!("diff query {key} is not a commit id: {error}"))
+fn parse_diff_commit(
+    key: &str,
+    value: &str,
+    db: &Mutex<Connection>,
+    project: &str,
+) -> shinu::Result<Uuid> {
+    resolve_ckpt_id(db, value, project).map_err(|error| match error {
+        shinu::Error::Invalid(detail) => {
+            shinu::Error::Invalid(format!("diff query {key} is not a commit id: {detail}"))
+        }
+        other => other,
     })
 }
 
@@ -5141,12 +5186,15 @@ fn fork_request(body: &[u8], ckpt: Uuid) -> shinu::Result<Req> {
         readiness: value_readiness(&value)?,
     })
 }
-fn template_create_request(body: &[u8]) -> shinu::Result<Req> {
+fn template_create_request(
+    body: &[u8],
+    db: &Mutex<Connection>,
+    project: &str,
+) -> shinu::Result<Req> {
     let value = parse_body(body)?;
     let name = value_string(&value, "name")?;
     state::validate_template_name(&name)?;
-    let checkpoint = Uuid::parse_str(&value_string(&value, "checkpoint")?)
-        .map_err(|error| shinu::Error::Invalid(format!("invalid checkpoint id: {error}")))?;
+    let checkpoint = resolve_ckpt_id(db, &value_string(&value, "checkpoint")?, project)?;
     Ok(Req::CreateTemplate { name, checkpoint })
 }
 
@@ -5209,12 +5257,14 @@ fn request_for(
     body: &[u8],
     from: Option<i64>,
     to: Option<i64>,
+    db: &Mutex<Connection>,
+    project: &str,
 ) -> shinu::Result<(Req, u16)> {
     match endpoint {
         Endpoint::Spaces if method == "GET" => Ok((Req::Ls, 200)),
         Endpoint::Spaces => Ok((new_request(body)?, 201)),
         Endpoint::Templates if method == "GET" => Ok((Req::ListTemplates, 200)),
-        Endpoint::Templates => Ok((template_create_request(body)?, 201)),
+        Endpoint::Templates => Ok((template_create_request(body, db, project)?, 201)),
         Endpoint::Template(name) => {
             state::validate_template_name(&name)?;
             Ok((Req::DeleteTemplate { name }, 200))
@@ -5251,33 +5301,21 @@ fn request_for(
         Endpoint::Commit(space) => Ok((commit_request(body, space)?, 201)),
         Endpoint::Log(space) => Ok((Req::Log { space }, 200)),
         Endpoint::Reflog(space) => Ok((Req::Reflog { space }, 200)),
-        Endpoint::Diff(space) => Ok((diff_request("", space)?, 200)),
+        Endpoint::Diff(space) => Ok((diff_request("", space, db, project)?, 200)),
         Endpoint::Checkout(space) => Ok((
             Req::Checkout {
                 space,
-                commit: Uuid::parse_str(&body_string(body, "commit")?).map_err(|error| {
-                    shinu::Error::Invalid(format!("invalid commit id: {error}"))
-                })?,
+                commit: resolve_ckpt_id(db, &body_string(body, "commit")?, project)?,
             },
             200,
         )),
         Endpoint::Fork(commit) => Ok((
-            fork_request(
-                body,
-                Uuid::parse_str(&commit).map_err(|error| {
-                    shinu::Error::Invalid(format!("invalid commit id: {error}"))
-                })?,
-            )?,
+            fork_request(body, resolve_ckpt_id(db, &commit, project)?)?,
             201,
         )),
         Endpoint::Lease(space) => Ok((lease_request(body, space)?, 200)),
         Endpoint::RmCkpt(commit) => Ok((
-            rmckpt_request(
-                body,
-                Uuid::parse_str(&commit).map_err(|error| {
-                    shinu::Error::Invalid(format!("invalid commit id: {error}"))
-                })?,
-            )?,
+            rmckpt_request(body, resolve_ckpt_id(db, &commit, project)?)?,
             200,
         )),
         Endpoint::Gc => Ok((gc_request(body)?, 200)),
@@ -7546,7 +7584,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         (None, None)
     };
     if let Endpoint::Diff(space) = &endpoint {
-        let req = match diff_request(&request.path, space.clone()) {
+        let req = match diff_request(&request.path, space.clone(), ctx.db, project) {
             Ok(req) => req,
             Err(error) => {
                 respond_error(&mut stream, http::status_for(&error), &error)?;
@@ -7569,6 +7607,8 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             &request.body,
             None,
             None,
+            ctx.db,
+            project,
         ) {
             Ok((req, _)) => req,
             Err(error) => {
@@ -7771,7 +7811,15 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         return Ok(());
     }
 
-    let (req, status) = match request_for(endpoint, &request.method, &request.body, from, to) {
+    let (req, status) = match request_for(
+        endpoint,
+        &request.method,
+        &request.body,
+        from,
+        to,
+        ctx.db,
+        project,
+    ) {
         Ok(request) => request,
         Err(error) => {
             respond_error(&mut stream, http::status_for(&error), &error)?;
@@ -8291,6 +8339,7 @@ mod tests {
         let policy =
             json!({"command":["/usr/local/bin/ready","one argument"],"timeout_seconds":90});
         let checkpoint = Uuid::new_v4();
+        let db = test_db(&test_root("readiness-request-for"));
         for (endpoint, method, body) in [
             (
                 super::Endpoint::Spaces,
@@ -8314,6 +8363,8 @@ mod tests {
                 &serde_json::to_vec(&body).unwrap(),
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .unwrap();
             assert_eq!(serde_json::to_value(request).unwrap()["readiness"], policy);
@@ -8859,6 +8910,7 @@ esac
 
     #[test]
     fn detached_job_parser_rejects_oversized_argv() {
+        let db = test_db(&test_root("job-oversized-argv"));
         let too_many = format!(
             "{{\"cmd\":[{}]}}",
             (0..257).map(|_| "\"x\"").collect::<Vec<_>>().join(",")
@@ -8870,6 +8922,8 @@ esac
                 too_many.as_bytes(),
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .is_err()
         );
@@ -8881,6 +8935,8 @@ esac
                 too_wide.as_bytes(),
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .is_err()
         );
@@ -9561,12 +9617,15 @@ esac
 
     #[test]
     fn exec_request_defaults_session_and_rejects_unsafe_ids() {
+        let db = test_db(&test_root("exec-session-ids"));
         let (request, status) = super::request_for(
             super::Endpoint::Exec("demo".into()),
             "POST",
             br#"{"cmd":["pwd"]}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("parse stateless exec request");
         assert_eq!(status, 200);
@@ -9585,6 +9644,8 @@ esac
             br#"{"cmd":["pwd"],"session":"agent_1"}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("parse persistent exec request");
         assert!(matches!(
@@ -9727,9 +9788,17 @@ esac
         assert!(matches!(&lease, super::Endpoint::Lease(space) if space == "demo"));
         assert!(super::method_allowed(&lease, "PATCH"));
         assert!(!super::method_allowed(&lease, "GET"));
-        let (request, status) =
-            super::request_for(lease, "PATCH", br#"{"ttl_seconds":60}"#, None, None)
-                .expect("positive lease request");
+        let db = test_db(&test_root("lease-route"));
+        let (request, status) = super::request_for(
+            lease,
+            "PATCH",
+            br#"{"ttl_seconds":60}"#,
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .expect("positive lease request");
         assert_eq!(status, 200);
         assert!(matches!(
             request,
@@ -9745,6 +9814,8 @@ esac
             br#"{"ttl_seconds":null}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("lease clear request");
         assert!(matches!(
@@ -9768,6 +9839,8 @@ esac
                     body,
                     None,
                     None,
+                    &db,
+                    "project-a",
                 )
                 .is_err(),
                 "invalid lease body should fail: {}",
@@ -9806,6 +9879,7 @@ esac
         ));
         assert!(super::new_request(br#"{"name":"web","ttl_seconds":0}"#).is_err());
 
+        let db = test_db(&test_root("fork-ttl"));
         let checkpoint = Uuid::new_v4();
         let fork = super::request_for(
             super::Endpoint::Fork(checkpoint.to_string()),
@@ -9813,6 +9887,8 @@ esac
             br#"{"name":"fork","ttl_seconds":30}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("expiring fork");
         assert!(matches!(
@@ -9829,6 +9905,8 @@ esac
                 br#"{"name":"fork","ttl_seconds":0}"#,
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .is_err()
         );
@@ -10124,9 +10202,18 @@ esac
         assert!(super::method_allowed(&fork, "POST"));
         assert!(!super::method_allowed(&fork, "GET"));
 
+        let db = test_db(&test_root("template-routes"));
         let body = format!(r#"{{"name":"release","checkpoint":"{checkpoint}"}}"#);
-        let (request, status) = super::request_for(collection, "POST", body.as_bytes(), None, None)
-            .expect("create template request");
+        let (request, status) = super::request_for(
+            collection,
+            "POST",
+            body.as_bytes(),
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .expect("create template request");
         assert_eq!(status, 201);
         assert!(matches!(
             request,
@@ -10140,13 +10227,16 @@ esac
             &[],
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("list template request");
         assert_eq!(status, 200);
         assert!(matches!(request, Req::ListTemplates));
 
         let (request, status) =
-            super::request_for(item, "DELETE", &[], None, None).expect("delete template request");
+            super::request_for(item, "DELETE", &[], None, None, &db, "project-a")
+                .expect("delete template request");
         assert_eq!(status, 200);
         assert!(matches!(request, Req::DeleteTemplate { name } if name == "release"));
 
@@ -10156,6 +10246,8 @@ esac
             br#"{"name":"forked","ttl_seconds":60}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("fork template request");
         assert_eq!(status, 201);
@@ -10172,6 +10264,8 @@ esac
                 br#"{"name":"release","checkpoint":"not-a-uuid"}"#,
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .is_err()
         );
@@ -10182,6 +10276,8 @@ esac
                 br#"{"name":"Release","checkpoint":"00000000-0000-0000-0000-000000000000"}"#,
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .is_err()
         );
@@ -10192,6 +10288,8 @@ esac
                 &[],
                 None,
                 None,
+                &db,
+                "project-a",
             )
             .is_err()
         );
@@ -10219,11 +10317,14 @@ esac
         assert!(!super::method_allowed(&push, "GET"));
         assert!(super::method_allowed(&pull, "GET"));
         assert!(!super::method_allowed(&pull, "POST"));
+        let db = test_db(&test_root("diff-query"));
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         let request = super::diff_request(
             &format!("/v1/spaces/demo/diff?from={first}&to={second}&all=1&limit=12"),
             "demo".to_owned(),
+            &db,
+            "project-a",
         )
         .expect("diff query");
         assert!(matches!(
@@ -10469,12 +10570,15 @@ esac
         assert!(matches!(images, super::Endpoint::Images));
         assert!(super::method_allowed(&images, "GET"));
         assert!(!super::method_allowed(&images, "POST"));
+        let db = test_db(&test_root("resize-route"));
         let (request, status) = super::request_for(
             resize,
             "PATCH",
             br#"{"vcpus":4,"mem_mib":null}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("parse resize request");
         assert_eq!(status, 200);
@@ -10494,12 +10598,15 @@ esac
 
     #[test]
     fn commit_request_defaults_snapshot_to_none() {
+        let db = test_db(&test_root("commit-default-snapshot"));
         let (request, status) = super::request_for(
             super::Endpoint::Commit("demo".into()),
             "POST",
             br#"{"note":"disk","hot":false}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("parse commit request");
         assert_eq!(status, 201);
@@ -10517,6 +10624,8 @@ esac
             br#"{"note":"memory","hot":false,"snapshot":"full"}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("parse full commit request");
         assert_eq!(status, 201);
@@ -10533,6 +10642,8 @@ esac
             br#"{"note":"delta","hot":false,"snapshot":"diff"}"#,
             None,
             None,
+            &db,
+            "project-a",
         )
         .expect("parse diff commit request");
         assert_eq!(status, 201);
@@ -12017,6 +12128,7 @@ esac
 
     #[test]
     fn rmckpt_request_accepts_empty_or_detach_body_only() {
+        let db = test_db(&test_root("rmckpt-body"));
         let checkpoint = Uuid::new_v4();
         let parse = |body: &[u8]| {
             super::request_for(
@@ -12025,6 +12137,8 @@ esac
                 body,
                 None,
                 None,
+                &db,
+                "project-a",
             )
         };
         for (body, expected) in [
@@ -12958,6 +13072,253 @@ esac
         .unwrap();
         let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn http_boundaries_resolve_project_scoped_commit_prefixes() {
+        let root = test_root("http-commit-prefixes");
+        let space_id = Uuid::new_v4();
+        let make_ckpt = |id: &str, project: &str| Ckpt {
+            id: Uuid::parse_str(id).unwrap(),
+            space: space_id,
+            project: project.into(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            snapshot_version: None,
+            readiness: None,
+            note: "prefix test".into(),
+            created_at: Utc::now(),
+        };
+        let first_alpha = make_ckpt("deadbeef-1111-4000-8000-000000000001", "project-a");
+        let second_alpha = make_ckpt("deadb000-2222-4000-8000-000000000002", "project-a");
+        let third_alpha = make_ckpt("cafebabe-3333-4000-8000-000000000003", "project-a");
+        let beta_ckpt = make_ckpt("f00dbabe-4444-4000-8000-000000000004", "project-b");
+        store_state(
+            &root,
+            &State {
+                spaces: Vec::new(),
+                ckpts: vec![
+                    first_alpha.clone(),
+                    second_alpha,
+                    third_alpha.clone(),
+                    beta_ckpt,
+                ],
+                templates: Vec::new(),
+            },
+        );
+        let db = test_db(&root);
+
+        // Checkout resolves 8-character prefix.
+        let (req, status) = super::request_for(
+            super::Endpoint::Checkout("demo".into()),
+            "POST",
+            br#"{"commit":"deadbeef"}"#,
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .expect("checkout prefix");
+        assert_eq!(status, 200);
+        assert!(matches!(
+            req,
+            Req::Checkout { space, commit } if space == "demo" && commit == first_alpha.id
+        ));
+
+        // Fork resolves 8-character prefix.
+        let (req, status) = super::request_for(
+            super::Endpoint::Fork("deadbeef".into()),
+            "POST",
+            br#"{"name":"forked"}"#,
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .expect("fork prefix");
+        assert_eq!(status, 201);
+        assert!(matches!(
+            req,
+            Req::Fork { ckpt, name, .. } if ckpt == first_alpha.id && name == "forked"
+        ));
+
+        // RmCkpt resolves 8-character prefix.
+        let (req, status) = super::request_for(
+            super::Endpoint::RmCkpt("deadbeef".into()),
+            "DELETE",
+            &[],
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .expect("rmckpt prefix");
+        assert_eq!(status, 200);
+        assert!(matches!(
+            req,
+            Req::RmCkpt { ckpt, detach: false } if ckpt == first_alpha.id
+        ));
+
+        // Template create resolves 8-character prefix.
+        let (req, status) = super::request_for(
+            super::Endpoint::Templates,
+            "POST",
+            br#"{"name":"base","checkpoint":"deadbeef"}"#,
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .expect("template create prefix");
+        assert_eq!(status, 201);
+        assert!(matches!(
+            req,
+            Req::CreateTemplate { name, checkpoint } if name == "base" && checkpoint == first_alpha.id
+        ));
+
+        // Diff query parameters resolve prefixes.
+        let req = super::diff_request(
+            "/v1/spaces/demo/diff?from=deadbeef&to=cafebabe",
+            "demo".into(),
+            &db,
+            "project-a",
+        )
+        .expect("diff query prefixes");
+        assert!(matches!(
+            req,
+            Req::Diff {
+                space,
+                from: Some(from),
+                to: Some(to),
+                ..
+            } if space == "demo" && from == first_alpha.id && to == third_alpha.id
+        ));
+
+        // Ambiguous prefix returns Invalid (HTTP 400).
+        let ambiguous = super::request_for(
+            super::Endpoint::Fork("deadb".into()),
+            "POST",
+            br#"{"name":"forked"}"#,
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .unwrap_err();
+        assert_eq!(shinu::http::status_for(&ambiguous), 400);
+
+        // Cross-project prefix returns NotFound (HTTP 404).
+        let foreign = super::request_for(
+            super::Endpoint::RmCkpt("f00dbabe".into()),
+            "DELETE",
+            &[],
+            None,
+            None,
+            &db,
+            "project-a",
+        )
+        .unwrap_err();
+        assert_eq!(shinu::http::status_for(&foreign), 404);
+
+        // Malformed prefix returns Invalid (HTTP 400).
+        let malformed = super::diff_request(
+            "/v1/spaces/demo/diff?from=dea",
+            "demo".into(),
+            &db,
+            "project-a",
+        )
+        .unwrap_err();
+        assert_eq!(shinu::http::status_for(&malformed), 400);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn diff_source_prefers_hex_named_space_over_commit_prefix_and_rejects_ambiguity() {
+        let root = test_root("diff-source-prefix");
+        let hex_space = Space {
+            id: Uuid::new_v4(),
+            name: "deadbeef".into(),
+            project: "project-a".into(),
+            image: Image::Void,
+            parent: None,
+            head: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            network: None,
+            expires_at: None,
+            created_at: Utc::now(),
+            write_cap_mib: 0,
+            stopped_reason: None,
+            readiness: None,
+        };
+        let make_ckpt = |id: &str| Ckpt {
+            id: Uuid::parse_str(id).unwrap(),
+            space: hex_space.id,
+            project: "project-a".into(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            snapshot_version: None,
+            readiness: None,
+            note: "diff source test".into(),
+            created_at: Utc::now(),
+        };
+        let ckpt_same_hex = make_ckpt("deadbeef-1111-4000-8000-000000000001");
+        let ckpt_unique = make_ckpt("cafebabe-2222-4000-8000-000000000002");
+        let first_ambiguous = make_ckpt("12345678-3333-4000-8000-000000000003");
+        let second_ambiguous = make_ckpt("12345000-4444-4000-8000-000000000004");
+        let state = State {
+            spaces: vec![hex_space.clone()],
+            ckpts: vec![
+                ckpt_same_hex,
+                ckpt_unique.clone(),
+                first_ambiguous,
+                second_ambiguous,
+            ],
+            templates: Vec::new(),
+        };
+        store_state(&root, &state);
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+
+        // Hex-named space keeps priority over a commit with the same prefix.
+        assert!(matches!(
+            super::resolve_diff_source(&ctx, &state, "deadbeef", "project-a").unwrap(),
+            super::DiffSource::Space(id) if id == hex_space.id
+        ));
+
+        // Non-space prefix resolves to its matching commit.
+        assert!(matches!(
+            super::resolve_diff_source(&ctx, &state, "cafebabe", "project-a").unwrap(),
+            super::DiffSource::Ckpt(id) if id == ckpt_unique.id
+        ));
+
+        // Ambiguous non-space prefix returns Invalid (HTTP 400).
+        let ambiguous = super::resolve_diff_source(&ctx, &state, "12345", "project-a")
+            .err()
+            .expect("ambiguous diff source");
+        assert_eq!(shinu::http::status_for(&ambiguous), 400);
+
+        // Non-hex unknown space returns NotFound (HTTP 404).
+        let missing_space = super::resolve_diff_source(&ctx, &state, "missing-space", "project-a")
+            .err()
+            .expect("missing space");
+        assert_eq!(shinu::http::status_for(&missing_space), 404);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

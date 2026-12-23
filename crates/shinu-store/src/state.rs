@@ -777,6 +777,54 @@ pub fn find_ckpt(conn: &Connection, id: Uuid, project: &str) -> Result<Option<Ck
     .map_err(Into::into)
 }
 
+/// Returns whether `value` is syntactically either a full UUID or a valid
+/// checkpoint prefix (4–36 ASCII hex digits or hyphens, with at least 4 hex
+/// digits).
+pub fn is_ckpt_prefix_candidate(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok() || is_valid_ckpt_prefix_syntax(value)
+}
+
+fn is_valid_ckpt_prefix_syntax(prefix: &str) -> bool {
+    (4..=36).contains(&prefix.len())
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        && prefix.bytes().filter(u8::is_ascii_hexdigit).count() >= 4
+}
+
+/// Resolves a full checkpoint UUID or a project-scoped commit prefix to a
+/// concrete `Uuid`.
+///
+/// Full UUIDs are returned immediately without querying SQLite so existing
+/// exact-match callers preserve their downstream lookup behavior. Shorter
+/// prefixes must contain at least 4 hex characters (only ASCII hex digits and
+/// hyphens) and uniquely match one checkpoint in `project`.
+pub fn resolve_ckpt_id(conn: &Connection, prefix: &str, project: &str) -> Result<Uuid> {
+    if let Ok(id) = Uuid::parse_str(prefix) {
+        return Ok(id);
+    }
+    if !is_valid_ckpt_prefix_syntax(prefix) {
+        return Err(Error::Invalid(format!(
+            "invalid commit id or prefix {prefix:?}: expected a full UUID or at least 4 hex characters"
+        )));
+    }
+    let pattern = format!("{}%", prefix.to_ascii_lowercase());
+    let mut statement =
+        conn.prepare("SELECT id FROM ckpts WHERE project = ?1 AND id LIKE ?2 LIMIT 2")?;
+    let matches = statement
+        .query_map(params![project, pattern], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    match matches.as_slice() {
+        [] => Err(Error::NotFound(format!("commit {prefix} not found"))),
+        [single] => Uuid::parse_str(single).map_err(|error| {
+            Error::Internal(format!("invalid checkpoint id in database: {error}"))
+        }),
+        _ => Err(Error::Invalid(format!(
+            "commit prefix {prefix} is ambiguous; provide more characters"
+        ))),
+    }
+}
+
 pub fn count_spaces(conn: &Connection, project: &str) -> Result<u32> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM spaces WHERE project = ?1",
@@ -2649,5 +2697,120 @@ mod db_tests {
         clear_project_limits(&conn, "alpha").unwrap();
         assert!(project_limit_overrides(&conn, "alpha").unwrap().is_none());
         assert!(project_limits(&conn, "alpha").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_ckpt_id_handles_exact_prefixes_ambiguity_isolation_and_malformed_inputs() {
+        let conn = db();
+        let space_id = Uuid::new_v4();
+        let make_ckpt = |id: &str, project: &str| Ckpt {
+            id: Uuid::parse_str(id).unwrap(),
+            space: space_id,
+            project: project.into(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            snapshot_version: None,
+            readiness: None,
+            note: "test".into(),
+            created_at: Utc::now(),
+        };
+
+        let alpha_one = make_ckpt("deadbeef-1111-4000-8000-000000000001", "alpha");
+        let alpha_two = make_ckpt("deadb000-2222-4000-8000-000000000002", "alpha");
+        let beta_one = make_ckpt("deadbeef-3333-4000-8000-000000000003", "beta");
+        let beta_only = make_ckpt("cafebabe-4444-4000-8000-000000000004", "beta");
+        store(
+            &conn,
+            &State {
+                spaces: Vec::new(),
+                ckpts: vec![
+                    alpha_one.clone(),
+                    alpha_two,
+                    beta_one.clone(),
+                    beta_only.clone(),
+                ],
+                templates: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // Exact UUID returns immediately, even if not present in the database.
+        let unstored = Uuid::new_v4();
+        assert_eq!(
+            resolve_ckpt_id(&conn, &unstored.to_string(), "alpha").unwrap(),
+            unstored
+        );
+        assert_eq!(
+            resolve_ckpt_id(&conn, &alpha_one.id.to_string(), "alpha").unwrap(),
+            alpha_one.id
+        );
+
+        // Unique 8-character prefix (lowercase, uppercase, and hyphenated) resolves.
+        assert_eq!(
+            resolve_ckpt_id(&conn, "deadbeef", "alpha").unwrap(),
+            alpha_one.id
+        );
+        assert_eq!(
+            resolve_ckpt_id(&conn, "DEADBEEF", "alpha").unwrap(),
+            alpha_one.id
+        );
+        assert_eq!(
+            resolve_ckpt_id(&conn, "deadbeef-11", "alpha").unwrap(),
+            alpha_one.id
+        );
+        assert_eq!(
+            resolve_ckpt_id(&conn, "cafe", "beta").unwrap(),
+            beta_only.id
+        );
+
+        // Ambiguous prefix within the same project fails with Invalid.
+        assert!(matches!(
+            resolve_ckpt_id(&conn, "deadb", "alpha"),
+            Err(Error::Invalid(message)) if message.contains("ambiguous")
+        ));
+
+        // Cross-project isolation: beta's matching prefix does not cause ambiguity
+        // in alpha, and beta-only commits appear as NotFound to alpha.
+        assert_eq!(
+            resolve_ckpt_id(&conn, "deadbeef", "beta").unwrap(),
+            beta_one.id
+        );
+        assert!(matches!(
+            resolve_ckpt_id(&conn, "cafebabe", "alpha"),
+            Err(Error::NotFound(_))
+        ));
+
+        // Unknown valid prefix returns NotFound.
+        assert!(matches!(
+            resolve_ckpt_id(&conn, "12345678", "alpha"),
+            Err(Error::NotFound(_))
+        ));
+
+        // Malformed inputs (too short, non-hex, LIKE wildcards, hyphens-only, too long)
+        // return Invalid.
+        let too_long = "a".repeat(37);
+        for malformed in [
+            "",
+            "dea",
+            "----",
+            "dead%",
+            "dead_",
+            "short-id",
+            "dead/beef",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    resolve_ckpt_id(&conn, malformed, "alpha"),
+                    Err(Error::Invalid(_))
+                ),
+                "expected Invalid for malformed prefix {malformed:?}"
+            );
+        }
     }
 }

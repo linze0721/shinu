@@ -48,7 +48,7 @@ impl Server {
             }
             "shinu_create_template" => {
                 let name = required_template_name(arguments, "name")?;
-                let checkpoint = required_uuid(arguments, "checkpoint")?;
+                let checkpoint = required_string(arguments, "checkpoint")?;
                 request_structured_json(
                     &client,
                     "POST",
@@ -615,7 +615,7 @@ fn validate_arguments(name: &str, arguments: &Map<String, Value>) -> Result<(), 
 
         "shinu_create_template" => {
             required_template_name(arguments, "name")?;
-            required_uuid(arguments, "checkpoint")?;
+            required_string(arguments, "checkpoint")?;
             Ok(())
         }
         "shinu_create_space" => {
@@ -845,7 +845,7 @@ fn tool_definitions() -> Vec<Value> {
             "description": "为项目内已有的 checkpoint 创建不可变的命名 template；template 名称只能包含小写 ASCII 字母、数字和连字符。",
             "inputSchema": schema(json!({
                 "name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9-]+$", "description": "项目内 template 名称。"},
-                "checkpoint": {"type": "string", "format": "uuid", "description": "要固定引用的完整 checkpoint UUID。"}
+                "checkpoint": {"type": "string", "minLength": 1, "description": "要固定引用的 checkpoint ID（完整 UUID 或唯一前缀，至少 4 位十六进制字符）。"}
             }), &["name", "checkpoint"]),
         }),
         json!({
@@ -964,10 +964,10 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "shinu_checkout",
-            "description": "在需要把 space 回滚到某个 commit、复现旧状态或从安全存档继续试错时使用；space 必须先停止，先调用 shinu_stop；commit 必须使用完整 UUID，列表中显示的 8 字符短 ID 会被拒绝；checkout 前会自动存档当前状态，所以回滚是安全的，必要时可通过 reflog 找回它。",
+            "description": "在需要把 space 回滚到某个 commit、复现旧状态或从安全存档继续试错时使用；space 必须先停止，先调用 shinu_stop；commit 可使用完整 UUID 或唯一前缀（至少 4 位十六进制字符，例如列表显示的 8 字符短 ID）；checkout 前会自动存档当前状态，所以回滚是安全的，必要时可通过 reflog 找回它。",
             "inputSchema": schema(json!({
                 "space": {"type": "string", "minLength": 1, "description": "要切换状态的 space。"},
-                "commit": {"type": "string", "minLength": 1, "description": "目标 commit 的 ID。"}
+                "commit": {"type": "string", "minLength": 1, "description": "目标 commit 的 ID（完整 UUID 或唯一前缀）。"}
             }), &["space", "commit"]),
         }),
         json!({
@@ -1622,7 +1622,14 @@ mod tests {
         assert!(
             validate_arguments(
                 "shinu_create_template",
-                &arguments(json!({"name": "release-1", "checkpoint": "short-id"}))
+                &arguments(json!({"name": "release-1", "checkpoint": "deadbeef"}))
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arguments(
+                "shinu_create_template",
+                &arguments(json!({"name": "release-1", "checkpoint": ""}))
             )
             .is_err()
         );
@@ -1688,9 +1695,10 @@ mod tests {
             json!("^[a-z0-9-]+$")
         );
         assert_eq!(
-            create["inputSchema"]["properties"]["checkpoint"]["format"],
-            json!("uuid")
+            create["inputSchema"]["properties"]["checkpoint"]["minLength"],
+            json!(1)
         );
+        assert!(create["inputSchema"]["properties"]["checkpoint"]["format"].is_null());
 
         let delete = definition("shinu_delete_template");
         assert_eq!(delete["inputSchema"]["required"], json!(["name"]));
@@ -1732,6 +1740,13 @@ mod tests {
                 "POST /v1/templates HTTP/1.1",
                 Some(json!({"name": "release-1", "checkpoint": checkpoint})),
                 json!({"project": "project-a", "name": "release-1", "checkpoint": checkpoint}),
+            ),
+            (
+                "shinu_create_template",
+                json!({"name": "release-prefix", "checkpoint": "00000000"}),
+                "POST /v1/templates HTTP/1.1",
+                Some(json!({"name": "release-prefix", "checkpoint": "00000000"})),
+                json!({"project": "project-a", "name": "release-prefix", "checkpoint": checkpoint}),
             ),
             (
                 "shinu_list_templates",

@@ -97,6 +97,9 @@ for bin in curl tar mkfs.ext4 e2fsck resize2fs mount umount truncate \
            sha256sum uname cat dd dirname grep id mkdir rm stat; do
     command -v "$bin" >/dev/null 2>&1 || MISSING="$MISSING $bin"
 done
+if [ -d /proc/sys/net/ipv6 ]; then
+    command -v ip6tables >/dev/null 2>&1 || MISSING="$MISSING ip6tables"
+fi
 if [ -n "$MISSING" ]; then
     red "missing:$MISSING"
 else

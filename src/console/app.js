@@ -312,6 +312,7 @@
   function initConsole() {
     var state = {
       me: null,
+      view: 'spaces',
       spaces: null, /* null = never loaded; poll errors keep stale data */
       limits: null,
       usage: null,
@@ -324,6 +325,8 @@
     };
     var spacesCacheKey = '';
     var headCacheKey = '';
+    var spacesInFlight = null;
+    var quotaInFlight = null;
 
     /* Console-flavoured api(): an expired session (401) anywhere sends the
        browser back to the login page. */
@@ -614,7 +617,8 @@
     /* ---------- data loading ---------- */
 
     function refreshSpaces(quiet) {
-      return capi('GET', '/v1/spaces').then(
+      if (spacesInFlight) return spacesInFlight;
+      spacesInFlight = capi('GET', '/v1/spaces').then(
         function (data) {
           state.spaces = (data && data.spaces) || [];
           if (
@@ -638,11 +642,20 @@
           }
           $('#spaces-list').innerHTML = errorState(err.message, 'retry-spaces');
         }
+      ).then(
+        function () {
+          spacesInFlight = null;
+        },
+        function () {
+          spacesInFlight = null;
+        }
       );
+      return spacesInFlight;
     }
 
     function refreshQuota(quiet) {
-      return Promise.all([capi('GET', '/v1/limits'), capi('GET', '/v1/usage')]).then(
+      if (quotaInFlight) return quotaInFlight;
+      quotaInFlight = Promise.all([capi('GET', '/v1/limits'), capi('GET', '/v1/usage')]).then(
         function (results) {
           state.limits = results[0];
           state.usage = results[1];
@@ -655,7 +668,15 @@
           }
           $('#meters').innerHTML = errorState(err.message, 'retry-quota');
         }
+      ).then(
+        function () {
+          quotaInFlight = null;
+        },
+        function () {
+          quotaInFlight = null;
+        }
       );
+      return quotaInFlight;
     }
 
     function refreshTokens(quiet) {
@@ -704,9 +725,9 @@
     }
 
     /* ---------- view switching (sidemenu) ----------
-       The four panels are views: exactly one is visible at a time. Purely
-       presentational — all data loading/polling runs regardless of which
-       view is shown. */
+       The four panels are views: exactly one is visible at a time. Background
+       polling is gated to the active view, and switching views triggers a
+       fresh fetch for the newly active panel. */
 
     var views = {
       spaces: $('#spaces-panel'),
@@ -718,6 +739,8 @@
 
     function setView(name) {
       if (!views[name]) return;
+      var changed = state.view !== name;
+      state.view = name;
       Object.keys(views).forEach(function (key) {
         views[key].hidden = key !== name;
       });
@@ -725,6 +748,15 @@
         var active = menuItems[i].dataset.view === name;
         menuItems[i].classList.toggle('active', active);
         menuItems[i].setAttribute('aria-pressed', String(active));
+      }
+      if (changed && state.me) {
+        if (name === 'spaces' || name === 'commits') {
+          refreshSpaces(true);
+        } else if (name === 'quota') {
+          refreshQuota(true);
+        } else if (name === 'tokens') {
+          refreshTokens(true);
+        }
       }
     }
 
@@ -869,8 +901,11 @@
         refreshAll();
         setInterval(function () {
           if (document.hidden) return;
-          refreshSpaces(true);
-          refreshQuota(true);
+          if (state.view === 'spaces' || state.view === 'commits') {
+            refreshSpaces(true);
+          } else if (state.view === 'quota') {
+            refreshQuota(true);
+          }
         }, 5000);
       },
       function (err) {

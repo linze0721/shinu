@@ -357,7 +357,7 @@ All API routes require authentication header: `Authorization: Bearer <token>`.
 | `POST` | `/console/tokens` | — | `201 Created` `{"token":"..."}` | Mint new 32-byte API token for active project |
 | `DELETE` | `/console/tokens/{prefix}` | — | `200 OK` | Delete matching token prefix |
 | `POST` | `/v1/spaces` | `{"name":"web","image":"ubuntu","vcpus":2,"mem_mib":1024,"disk_mib":2048,"network":"lan","ttl_seconds":3600}` | `201 Created` | Create space with sizing, network, and optional `ttl_seconds` options |
-| `GET` | `/v1/spaces` | — | `200 OK` `{"spaces":[...],"ckpts":[...]}` | List spaces and commits in project namespace; space records include `expires_at` as RFC3339 or `null` |
+| `GET` | `/v1/spaces` | `?include_ckpts=1` (optional) | `200 OK` `{"spaces":[...]}` (adds `"ckpts":[...]` when `include_ckpts=1` or `true`) | List spaces in project namespace, optionally including commits; space records include `expires_at` as RFC3339 or `null` |
 | `DELETE` | `/v1/spaces/{name}` | — | `200 OK` `{"removed":"..."}` | Stop VM and delete space and its images |
 | `GET` | `/v1/templates` | — | `200 OK` `{"templates":[...]}` | List immutable project-scoped checkpoint templates, bounded to 256 retained references for the project and sorted by `name`, `created_at`, and `checkpoint` |
 | `POST` | `/v1/templates` | `{"name":"baseline","checkpoint":"<checkpoint-uuid>"}` | `201 Created` serialized Template | Create an immutable template reference to a same-project checkpoint; over the 256-per-project or 2048-global retention cap returns `429 Too Many Requests` |

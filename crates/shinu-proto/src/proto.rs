@@ -94,7 +94,10 @@ pub enum Req {
         #[serde(default)]
         detach: bool,
     },
-    Ls,
+    Ls {
+        #[serde(default)]
+        include_ckpts: bool,
+    },
     /// Starts the space's VM if it is not running and reports whether it booted.
     Start {
         space: String,

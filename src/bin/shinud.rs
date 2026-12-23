@@ -3224,10 +3224,20 @@ fn remove_checkpoint(ctx: &Ctx<'_>, project: &str, id: Uuid, detach: bool) -> sh
     Ok(response)
 }
 
-fn list_spaces(ctx: &Ctx<'_>, project: &str) -> shinu::Result<Value> {
-    let state = snapshot(ctx.db, ctx.registry)?;
-    let mut spaces = Vec::new();
-    for space in state.spaces.iter().filter(|space| space.project == project) {
+fn list_spaces(ctx: &Ctx<'_>, project: &str, include_ckpts: bool) -> shinu::Result<Value> {
+    let (project_spaces, project_ckpts) = {
+        let _state_guard = lock_state(ctx.registry);
+        let connection = lock_db(ctx.db);
+        let spaces = state::list_spaces_for_project(&connection, project)?;
+        let ckpts = if include_ckpts {
+            state::list_ckpts_for_project(&connection, project)?
+        } else {
+            Vec::new()
+        };
+        (spaces, ckpts)
+    };
+    let mut spaces = Vec::with_capacity(project_spaces.len());
+    for space in &project_spaces {
         let mut value = serde_json::to_value(space)?;
         if let Some(object) = value.as_object_mut() {
             let size =
@@ -3240,12 +3250,11 @@ fn list_spaces(ctx: &Ctx<'_>, project: &str) -> shinu::Result<Value> {
         }
         spaces.push(value);
     }
-    let mut checkpoints = Vec::new();
-    for checkpoint in state
-        .ckpts
-        .iter()
-        .filter(|checkpoint| checkpoint.project == project)
-    {
+    if !include_ckpts {
+        return Ok(json!({ "spaces": spaces }));
+    }
+    let mut checkpoints = Vec::with_capacity(project_ckpts.len());
+    for checkpoint in &project_ckpts {
         let mut value = checkpoint_json(checkpoint)?;
         if let Some(object) = value.as_object_mut() {
             // Missing checkpoint files are represented as zero by the probe;
@@ -4397,7 +4406,7 @@ fn handle(ctx: &Ctx<'_>, req: Req, project: &str) -> shinu::Result<Value> {
         ),
         Req::Rm { space } => remove_space(ctx, project, space),
         Req::RmCkpt { ckpt, detach } => remove_checkpoint(ctx, project, ckpt, detach),
-        Req::Ls => list_spaces(ctx, project),
+        Req::Ls { include_ckpts } => list_spaces(ctx, project, include_ckpts),
         Req::SubmitJob { space, cmd, stdin } => submit_job(ctx, project, space, cmd, stdin),
         Req::ListJobs => list_jobs(ctx, project),
         Req::GetJob { id } => get_job_value(ctx, project, id),
@@ -4811,6 +4820,56 @@ fn usage_query(path: &str) -> shinu::Result<(Option<i64>, Option<i64>)> {
     }
     Ok((from, to))
 }
+
+fn spaces_query(path: &str) -> shinu::Result<bool> {
+    let Some((_, query)) = path.split_once('?') else {
+        return Ok(false);
+    };
+    if query.is_empty() {
+        return Ok(false);
+    }
+    let mut include_ckpts = None;
+    for pair in query.split('&') {
+        let (raw_key, raw_value) = pair
+            .split_once('=')
+            .ok_or_else(|| shinu::Error::Invalid("spaces query must use key=value".into()))?;
+        let key = decode_segment(raw_key)
+            .ok_or_else(|| shinu::Error::Invalid("spaces query key is not valid UTF-8".into()))?;
+        let value = decode_segment(raw_value).ok_or_else(|| {
+            shinu::Error::Invalid(format!("spaces query value for {key} is invalid"))
+        })?;
+        match key.as_str() {
+            "include_ckpts" => {
+                if include_ckpts.is_some() {
+                    return Err(shinu::Error::Invalid(
+                        "duplicate spaces query key: include_ckpts".into(),
+                    ));
+                }
+                include_ckpts = Some(match value.as_str() {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => {
+                        return Err(shinu::Error::Invalid(
+                            "spaces query include_ckpts must be 1, true, 0, or false".into(),
+                        ));
+                    }
+                });
+            }
+            _ => {
+                return Err(shinu::Error::Invalid(format!(
+                    "unknown spaces query key: {key}"
+                )));
+            }
+        }
+    }
+    Ok(include_ckpts.unwrap_or(false))
+}
+
+fn spaces_list_request(path: &str) -> shinu::Result<Req> {
+    Ok(Req::Ls {
+        include_ckpts: spaces_query(path)?,
+    })
+}
 fn diff_request(path: &str, space: String) -> shinu::Result<Req> {
     let mut from = None;
     let mut to = None;
@@ -5211,7 +5270,12 @@ fn request_for(
     to: Option<i64>,
 ) -> shinu::Result<(Req, u16)> {
     match endpoint {
-        Endpoint::Spaces if method == "GET" => Ok((Req::Ls, 200)),
+        Endpoint::Spaces if method == "GET" => Ok((
+            Req::Ls {
+                include_ckpts: false,
+            },
+            200,
+        )),
         Endpoint::Spaces => Ok((new_request(body)?, 201)),
         Endpoint::Templates if method == "GET" => Ok((Req::ListTemplates, 200)),
         Endpoint::Templates => Ok((template_create_request(body)?, 201)),
@@ -7545,6 +7609,23 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
     } else {
         (None, None)
     };
+    if matches!(&endpoint, Endpoint::Spaces) && request.method == "GET" {
+        let req = match spaces_list_request(&request.path) {
+            Ok(req) => req,
+            Err(error) => {
+                respond_error(&mut stream, http::status_for(&error), &error)?;
+                return Ok(());
+            }
+        };
+        match handle(ctx, req, project) {
+            Ok(value) => {
+                record_usage(ctx.db, project, "api_call", None, 1)?;
+                http::respond(&mut stream, 200, &value)?;
+            }
+            Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+        }
+        return Ok(());
+    }
     if let Endpoint::Diff(space) = &endpoint {
         let req = match diff_request(&request.path, space.clone()) {
             Ok(req) => req,
@@ -8121,7 +8202,14 @@ mod tests {
         }
         child.wait().unwrap();
         assert!(!still_running);
-        let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
+        let listing = handle(
+            &ctx,
+            Req::Ls {
+                include_ckpts: false,
+            },
+            "project-a",
+        )
+        .unwrap();
         assert_eq!(listing["spaces"][0]["stopped_reason"], "write_cap_exceeded");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -8172,7 +8260,14 @@ mod tests {
                 expected
             );
         }
-        let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
+        let listing = handle(
+            &ctx,
+            Req::Ls {
+                include_ckpts: false,
+            },
+            "project-a",
+        )
+        .unwrap();
         assert_eq!(listing["spaces"][0]["write_cap_mib"], 20_480);
         assert_eq!(listing["spaces"][1]["write_cap_mib"], 0);
         std::fs::remove_dir_all(root).unwrap();
@@ -8209,7 +8304,14 @@ mod tests {
             matches!(result, Err(shinu::Error::Quota(message)) if message.contains("write_cap_exceeded"))
         );
         assert!(!shinu::vm_dir(&root, space.id).exists());
-        let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
+        let listing = handle(
+            &ctx,
+            Req::Ls {
+                include_ckpts: false,
+            },
+            "project-a",
+        )
+        .unwrap();
         assert_eq!(listing["spaces"][0]["stopped_reason"], "write_cap_exceeded");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -8940,7 +9042,8 @@ esac
         let _checkpoint_guard = checkpoint_guard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let listing = super::list_spaces(&ctx, project).expect("list checkpoint while locked");
+        let listing =
+            super::list_spaces(&ctx, project, true).expect("list checkpoint while locked");
         assert_eq!(listing["ckpts"][0]["exclusive"], 0);
         let dry_run = super::gc(&ctx, project, u64::MAX, true).expect("GC dry run while locked");
         assert_eq!(dry_run["dry_run"], true);
@@ -12948,7 +13051,14 @@ esac
         let (vm_cfg, net_cfg) = test_configs();
         let registry = registry();
         let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
-        let legacy = handle(&ctx, Req::Ls, "project-a").unwrap();
+        let legacy = handle(
+            &ctx,
+            Req::Ls {
+                include_ckpts: true,
+            },
+            "project-a",
+        )
+        .unwrap();
         assert_eq!(legacy["ckpts"][0]["consistency"], "crash");
         std::fs::create_dir_all(root.join("ckpts")).unwrap();
         std::fs::write(
@@ -12956,8 +13066,241 @@ esac
             br#"{"consistency":"application"}"#,
         )
         .unwrap();
-        let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
+        let listing = handle(
+            &ctx,
+            Req::Ls {
+                include_ckpts: true,
+            },
+            "project-a",
+        )
+        .unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn spaces_query_accepts_boolean_values_and_rejects_invalid_input() {
+        assert!(!super::spaces_query("/v1/spaces").expect("no query"));
+        assert!(!super::spaces_query("/v1/spaces?").expect("empty query"));
+        assert!(super::spaces_query("/v1/spaces?include_ckpts=1").expect("include_ckpts=1"));
+        assert!(super::spaces_query("/v1/spaces?include_ckpts=true").expect("include_ckpts=true"));
+        assert!(!super::spaces_query("/v1/spaces?include_ckpts=0").expect("include_ckpts=0"));
+        assert!(
+            !super::spaces_query("/v1/spaces?include_ckpts=false").expect("include_ckpts=false")
+        );
+
+        for invalid in [
+            "/v1/spaces?include_ckpts=yes",
+            "/v1/spaces?include_ckpts=TRUE",
+            "/v1/spaces?include_ckpts=",
+            "/v1/spaces?include_ckpts",
+            "/v1/spaces?include_ckpts=1&include_ckpts=0",
+            "/v1/spaces?other=1",
+        ] {
+            let error = super::spaces_query(invalid).expect_err(invalid);
+            assert_eq!(shinu::http::status_for(&error), 400, "path: {invalid}");
+        }
+    }
+
+    #[test]
+    fn list_spaces_skips_checkpoints_by_default_and_scopes_to_project() {
+        let root = test_root("list-spaces-opt-in-ckpts");
+        let alpha_space = snapshot_test_space(Uuid::new_v4(), None);
+        let mut beta_space = snapshot_test_space(Uuid::new_v4(), None);
+        beta_space.name = "other".into();
+        beta_space.project = "project-b".into();
+        let alpha_ckpt = checkpoint_for_snapshot_gate(false, None);
+        let mut beta_ckpt = checkpoint_for_snapshot_gate(false, None);
+        beta_ckpt.project = "project-b".into();
+        store_state(
+            &root,
+            &State {
+                spaces: vec![alpha_space.clone(), beta_space],
+                ckpts: vec![alpha_ckpt.clone(), beta_ckpt],
+                templates: Vec::new(),
+            },
+        );
+        std::fs::create_dir_all(root.join("ckpts")).unwrap();
+        // Write invalid JSON to checkpoint metadata; default list_spaces must
+        // skip reading it completely instead of failing.
+        std::fs::write(
+            super::checkpoint_metadata_path(&root, alpha_ckpt.id),
+            b"{invalid-json",
+        )
+        .unwrap();
+
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+
+        let default_listing = super::list_spaces(&ctx, "project-a", false)
+            .expect("default listing must skip checkpoint metadata reads");
+        assert_eq!(default_listing["spaces"].as_array().unwrap().len(), 1);
+        assert_eq!(default_listing["spaces"][0]["name"], alpha_space.name);
+        assert!(default_listing.get("ckpts").is_none());
+
+        assert!(
+            super::list_spaces(&ctx, "project-a", true).is_err(),
+            "opt-in listing must read checkpoint metadata"
+        );
+
+        std::fs::write(
+            super::checkpoint_metadata_path(&root, alpha_ckpt.id),
+            br#"{"consistency":"application"}"#,
+        )
+        .unwrap();
+        let full_listing = super::list_spaces(&ctx, "project-a", true)
+            .expect("opt-in listing should succeed with valid metadata");
+        assert_eq!(full_listing["spaces"].as_array().unwrap().len(), 1);
+        assert_eq!(full_listing["ckpts"].as_array().unwrap().len(), 1);
+        assert_eq!(full_listing["ckpts"][0]["id"], alpha_ckpt.id.to_string());
+        assert_eq!(full_listing["ckpts"][0]["consistency"], "application");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn http_get_spaces_supports_opt_in_include_ckpts_and_rejects_invalid_query() {
+        let root = test_root("http-get-spaces-include-ckpts");
+        let space = snapshot_test_space(Uuid::new_v4(), None);
+        let ckpt = checkpoint_for_snapshot_gate(false, None);
+        store_state(
+            &root,
+            &State {
+                spaces: vec![space],
+                ckpts: vec![ckpt.clone()],
+                templates: Vec::new(),
+            },
+        );
+        let token = shinu::token::mint().expect("mint token");
+        shinu::token::store(
+            &root,
+            &[shinu::token::Token {
+                hash: shinu::token::hash(&token),
+                project: "project-a".into(),
+                created_at: chrono::Utc::now(),
+            }],
+        )
+        .expect("store token");
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+
+        let request = |path: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let parse_body = |response: &str| -> serde_json::Value {
+            let (_, body) = response.split_once("\r\n\r\n").expect("http body");
+            serde_json::from_str(body).expect("json body")
+        };
+
+        let default_resp = serve_raw(&ctx, &request("/v1/spaces"));
+        assert!(default_resp.starts_with("HTTP/1.1 200"));
+        let default_json = parse_body(&default_resp);
+        assert_eq!(default_json["spaces"].as_array().unwrap().len(), 1);
+        assert!(default_json.get("ckpts").is_none());
+
+        for path in [
+            "/v1/spaces?include_ckpts=1",
+            "/v1/spaces?include_ckpts=true",
+        ] {
+            let resp = serve_raw(&ctx, &request(path));
+            assert!(resp.starts_with("HTTP/1.1 200"), "path: {path}");
+            let body = parse_body(&resp);
+            assert_eq!(body["spaces"].as_array().unwrap().len(), 1);
+            assert_eq!(body["ckpts"].as_array().unwrap().len(), 1);
+            assert_eq!(body["ckpts"][0]["id"], ckpt.id.to_string());
+        }
+
+        for path in [
+            "/v1/spaces?include_ckpts=0",
+            "/v1/spaces?include_ckpts=false",
+        ] {
+            let resp = serve_raw(&ctx, &request(path));
+            assert!(resp.starts_with("HTTP/1.1 200"), "path: {path}");
+            let body = parse_body(&resp);
+            assert_eq!(body["spaces"].as_array().unwrap().len(), 1);
+            assert!(body.get("ckpts").is_none());
+        }
+
+        for invalid in [
+            "/v1/spaces?include_ckpts=bogus",
+            "/v1/spaces?unknown=1",
+            "/v1/spaces?include_ckpts=1&include_ckpts=0",
+        ] {
+            let resp = serve_raw(&ctx, &request(invalid));
+            assert!(resp.starts_with("HTTP/1.1 400"), "path: {invalid}");
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_spaces_with_sixty_checkpoints_skips_checkpoint_fan_out_by_default() {
+        let root = test_root("list-spaces-sixty-ckpts");
+        std::fs::create_dir_all(root.join("spaces")).unwrap();
+        std::fs::create_dir_all(root.join("ckpts")).unwrap();
+
+        let mut spaces = Vec::new();
+        for idx in 0..2 {
+            let mut space = snapshot_test_space(Uuid::new_v4(), None);
+            space.name = format!("space-{idx}");
+            std::fs::write(shinu::space_image(&root, space.id), b"space").unwrap();
+            spaces.push(space);
+        }
+        let mut ckpts = Vec::new();
+        for idx in 0..60 {
+            let mut ckpt = checkpoint_for_snapshot_gate(true, None);
+            ckpt.space = spaces[0].id;
+            ckpt.note = format!("ckpt-{idx}");
+            std::fs::write(shinu::ckpt_image(&root, ckpt.id), b"img").unwrap();
+            std::fs::write(shinu::ckpt_mem(&root, ckpt.id), b"mem").unwrap();
+            std::fs::write(shinu::ckpt_state(&root, ckpt.id), b"state").unwrap();
+            std::fs::write(shinu::ckpt_key(&root, ckpt.id), b"key").unwrap();
+            std::fs::write(
+                shinu::ckpt_key(&root, ckpt.id).with_extension("pub"),
+                b"pub",
+            )
+            .unwrap();
+            std::fs::write(
+                super::checkpoint_metadata_path(&root, ckpt.id),
+                br#"{"consistency":"application"}"#,
+            )
+            .unwrap();
+            ckpts.push(ckpt);
+        }
+        store_state(
+            &root,
+            &State {
+                spaces,
+                ckpts,
+                templates: Vec::new(),
+            },
+        );
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+
+        let full_start = std::time::Instant::now();
+        let full = super::list_spaces(&ctx, "project-a", true).expect("opt-in listing");
+        let full_elapsed = full_start.elapsed();
+        assert_eq!(full["spaces"].as_array().unwrap().len(), 2);
+        assert_eq!(full["ckpts"].as_array().unwrap().len(), 60);
+
+        let default_start = std::time::Instant::now();
+        let default = super::list_spaces(&ctx, "project-a", false).expect("default listing");
+        let default_elapsed = default_start.elapsed();
+        assert_eq!(default["spaces"].as_array().unwrap().len(), 2);
+        assert!(default.get("ckpts").is_none());
+
+        eprintln!(
+            "60-ckpt benchmark: include_ckpts=true {:?}, include_ckpts=false {:?}",
+            full_elapsed, default_elapsed
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

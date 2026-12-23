@@ -777,6 +777,26 @@ pub fn find_ckpt(conn: &Connection, id: Uuid, project: &str) -> Result<Option<Ck
     .map_err(Into::into)
 }
 
+pub fn list_spaces_for_project(conn: &Connection, project: &str) -> Result<Vec<Space>> {
+    let mut statement = conn.prepare(
+        "SELECT id, name, project, image, parent, head, vcpus, mem_mib, disk_mib, network, expires_at, created_at, write_cap_mib, stopped_reason, readiness FROM spaces WHERE project = ?1 ORDER BY rowid",
+    )?;
+    let spaces = statement
+        .query_map(params![project], space_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(spaces)
+}
+
+pub fn list_ckpts_for_project(conn: &Connection, project: &str) -> Result<Vec<Ckpt>> {
+    let mut statement = conn.prepare(
+        "SELECT id, space, project, parent, auto, full, base, snapshot_version, note, created_at, vcpus, mem_mib, disk_mib, readiness FROM ckpts WHERE project = ?1 ORDER BY rowid",
+    )?;
+    let ckpts = statement
+        .query_map(params![project], ckpt_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ckpts)
+}
+
 pub fn count_spaces(conn: &Connection, project: &str) -> Result<u32> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM spaces WHERE project = ?1",
@@ -2649,5 +2669,80 @@ mod db_tests {
         clear_project_limits(&conn, "alpha").unwrap();
         assert!(project_limit_overrides(&conn, "alpha").unwrap().is_none());
         assert!(project_limits(&conn, "alpha").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_spaces_and_ckpts_for_project_are_scoped_and_ordered() {
+        let conn = db();
+        let first_alpha = Space {
+            id: Uuid::new_v4(),
+            name: "alpha-1".into(),
+            project: "project-a".into(),
+            image: Image::Void,
+            parent: None,
+            head: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            network: None,
+            expires_at: None,
+            created_at: Utc::now(),
+            write_cap_mib: 0,
+            stopped_reason: None,
+            readiness: None,
+        };
+        let beta_space = Space {
+            id: Uuid::new_v4(),
+            name: "beta-1".into(),
+            project: "project-b".into(),
+            ..first_alpha.clone()
+        };
+        let second_alpha = Space {
+            id: Uuid::new_v4(),
+            name: "alpha-2".into(),
+            project: "project-a".into(),
+            ..first_alpha.clone()
+        };
+        let alpha_ckpt = Ckpt {
+            id: Uuid::new_v4(),
+            space: first_alpha.id,
+            project: "project-a".into(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            snapshot_version: None,
+            note: "a-commit".into(),
+            created_at: Utc::now(),
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            readiness: None,
+        };
+        let beta_ckpt = Ckpt {
+            id: Uuid::new_v4(),
+            space: beta_space.id,
+            project: "project-b".into(),
+            note: "b-commit".into(),
+            ..alpha_ckpt.clone()
+        };
+        let state = State {
+            spaces: vec![first_alpha.clone(), beta_space, second_alpha.clone()],
+            ckpts: vec![alpha_ckpt.clone(), beta_ckpt],
+            templates: Vec::new(),
+        };
+        store(&conn, &state).unwrap();
+
+        let alpha_spaces = list_spaces_for_project(&conn, "project-a").unwrap();
+        assert_eq!(alpha_spaces.len(), 2);
+        assert_eq!(alpha_spaces[0].id, first_alpha.id);
+        assert_eq!(alpha_spaces[1].id, second_alpha.id);
+
+        let alpha_ckpts = list_ckpts_for_project(&conn, "project-a").unwrap();
+        assert_eq!(alpha_ckpts.len(), 1);
+        assert_eq!(alpha_ckpts[0].id, alpha_ckpt.id);
+
+        assert_eq!(list_spaces_for_project(&conn, "missing").unwrap().len(), 0);
+        assert_eq!(list_ckpts_for_project(&conn, "missing").unwrap().len(), 0);
     }
 }

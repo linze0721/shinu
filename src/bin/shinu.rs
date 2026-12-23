@@ -1103,7 +1103,7 @@ fn run_command(client: &Client, command: Command) -> Result<i32, String> {
             print_images(&response_value_from_body(&body)?);
         }
         Command::Ls { json } => {
-            let response = request_json(client, "GET", "/v1/spaces", None)?;
+            let response = request_json(client, "GET", "/v1/spaces?include_ckpts=1", None)?;
             let body = successful_body(response)?;
             if json {
                 print_raw_json(&body)?;
@@ -2845,5 +2845,52 @@ mod tests {
         let error = find_token_index(&tokens, "abc").unwrap_err();
         assert!(error.contains("multiple"));
         assert_eq!(find_token_index(&tokens, "abcdef"), Ok(0));
+    }
+
+    #[test]
+    fn ls_requests_checkpoints_while_network_uses_default_spaces_endpoint() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let capture_request_line = |command: Command, body: &'static str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock daemon");
+            let addr = listener.local_addr().expect("mock daemon addr");
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut request_line = String::new();
+                reader
+                    .read_line(&mut request_line)
+                    .expect("read request line");
+                let mut header = String::new();
+                while reader.read_line(&mut header).expect("read header") > 2 {
+                    header.clear();
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).expect("write resp");
+                request_line
+            });
+            let endpoint = Endpoint::parse_environment(&format!("http://{addr}")).expect("ep");
+            let client = Client::new(endpoint, "test-token").expect("client");
+            let exit = run_command(&client, command).expect("run command");
+            assert_eq!(exit, 0);
+            handle.join().expect("join mock daemon")
+        };
+
+        let ls_line =
+            capture_request_line(Command::Ls { json: false }, r#"{"spaces":[],"ckpts":[]}"#);
+        assert_eq!(ls_line, "GET /v1/spaces?include_ckpts=1 HTTP/1.1\r\n");
+
+        let ls_json_line =
+            capture_request_line(Command::Ls { json: true }, r#"{"spaces":[],"ckpts":[]}"#);
+        assert_eq!(ls_json_line, "GET /v1/spaces?include_ckpts=1 HTTP/1.1\r\n");
+
+        let net_line =
+            capture_request_line(Command::Network { name: "lan".into() }, r#"{"spaces":[]}"#);
+        assert_eq!(net_line, "GET /v1/spaces HTTP/1.1\r\n");
     }
 }

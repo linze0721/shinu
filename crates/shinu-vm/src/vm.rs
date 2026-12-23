@@ -357,23 +357,86 @@ fn lock_forward_chain() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Runs an iptables check, then the add if the rule is absent.
+fn ipv6_enabled() -> bool {
+    Path::new(crate::net::PROC_NET_IPV6).is_dir()
+}
+
+/// Disables IPv6 on one guest tap and verifies the kernel accepted the setting.
+///
+/// Skips cleanly only when `ipv6_root` is absent (for example, hosts booted
+/// with `ipv6.disable=1`); otherwise fails closed so a guest tap never comes
+/// up with an auto-assigned `fe80::/64` link-local address.
+fn disable_tap_ipv6_at(ipv6_root: &Path, tap: &str) -> Result<()> {
+    if !ipv6_root.is_dir() {
+        return Ok(());
+    }
+    let path = crate::net::ipv6_disable_sysctl_path(ipv6_root, tap);
+    std::fs::write(&path, "1\n").map_err(|error| {
+        Error::Internal(format!(
+            "failed to disable IPv6 on {tap} via {}: {error}",
+            path.display()
+        ))
+    })?;
+    let actual = std::fs::read_to_string(&path).map_err(|error| {
+        Error::Internal(format!(
+            "failed to verify IPv6 disablement on {tap} via {}: {error}",
+            path.display()
+        ))
+    })?;
+    if actual.trim() != "1" {
+        return Err(Error::Internal(format!(
+            "expected {} to equal 1, got {:?}",
+            path.display(),
+            actual.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn disable_tap_ipv6(tap: &str) -> Result<()> {
+    disable_tap_ipv6_at(Path::new(crate::net::PROC_NET_IPV6), tap)
+}
+
+/// Runs an iptables/ip6tables check, then the add if the rule is absent.
 ///
 /// Every invocation waits for /run/xtables.lock rather than failing fast:
-/// iptables serialises all callers on that file, and concurrent VM boots
+/// xtables serialises all callers on that file, and concurrent VM boots
 /// would otherwise lose the race and report "Resource temporarily
 /// unavailable" instead of configuring their network.
-fn ensure_iptables_rule(check: &[&str], add: &[&str]) -> Result<()> {
+fn ensure_xtables_rule(program: &str, check: &[&str], add: &[&str]) -> Result<()> {
     fn with_wait<'a>(args: &[&'a str]) -> Vec<&'a str> {
         let mut full = vec!["-w", "5"];
         full.extend_from_slice(args);
         full
     }
-    let checked = run_command("iptables", &with_wait(check))?;
+    let checked = run_command(program, &with_wait(check))?;
     if checked.status.success() {
         return Ok(());
     }
-    require_success("iptables", &with_wait(add))
+    require_success(program, &with_wait(add))
+}
+
+fn ensure_iptables_rule(check: &[&str], add: &[&str]) -> Result<()> {
+    ensure_xtables_rule("iptables", check, add)
+}
+
+fn ensure_ip6tables_rule(check: &[&str], add: &[&str]) -> Result<()> {
+    ensure_xtables_rule("ip6tables", check, add)
+}
+
+fn ip6tables_drop_rule_args(chain: &str, rule: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut check = vec!["-C".to_owned(), chain.to_owned()];
+    check.extend(rule.iter().cloned());
+    let mut add = vec!["-I".to_owned(), chain.to_owned(), "1".to_owned()];
+    add.extend(rule.iter().cloned());
+    (check, add)
+}
+
+fn ensure_ip6tables_drop_rule(chain: &str, rule: &[String]) -> Result<()> {
+    let (check, add) = ip6tables_drop_rule_args(chain, rule);
+    let check = check.iter().map(String::as_str).collect::<Vec<_>>();
+    let add = add.iter().map(String::as_str).collect::<Vec<_>>();
+    ensure_ip6tables_rule(&check, &add)
 }
 
 fn input_chain_create_args() -> [&'static str; 2] {
@@ -419,7 +482,7 @@ fn ensure_input_rule(rule: &[String]) -> Result<()> {
     ensure_iptables_rule(&check, &add)
 }
 
-fn delete_iptables_rule(chain: &str, rule: &[String]) {
+fn delete_xtables_rule(program: &str, chain: &str, rule: &[String]) {
     let mut args = vec![
         "-w".to_owned(),
         "5".to_owned(),
@@ -428,7 +491,15 @@ fn delete_iptables_rule(chain: &str, rule: &[String]) {
     ];
     args.extend(rule.iter().cloned());
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let _ = run_command("iptables", &args);
+    let _ = run_command(program, &args);
+}
+
+fn delete_iptables_rule(chain: &str, rule: &[String]) {
+    delete_xtables_rule("iptables", chain, rule);
+}
+
+fn delete_ip6tables_rule(chain: &str, rule: &[String]) {
+    delete_xtables_rule("ip6tables", chain, rule);
 }
 
 fn ensure_forward_rule(rule: &[String], position: usize) -> Result<()> {
@@ -485,6 +556,7 @@ fn configure_tap(id: Uuid, cfg: &NetConfig, peers: &[String], setup: TapSetup) -
         TapSetup::Existing => require_success("ip", &["addr", "replace", &host_cidr, "dev", &tap])?,
     }
     ensure_address_free(id, &tap, &host_cidr)?;
+    disable_tap_ipv6(&tap)?;
     require_success("ip", &["link", "set", &tap, "up"])?;
 
     let nat_check = [
@@ -576,6 +648,9 @@ fn configure_tap(id: Uuid, cfg: &NetConfig, peers: &[String], setup: TapSetup) -
         {
             ensure_forward_rule(rule, position + 1)?;
         }
+        if ipv6_enabled() {
+            ensure_ip6tables_drop_rule("FORWARD", &crate::net::ipv6_drop_rule(&tap))?;
+        }
     }
     let _input_chain_guard = INPUT_CHAIN_LOCK
         .lock()
@@ -591,6 +666,9 @@ fn configure_tap(id: Uuid, cfg: &NetConfig, peers: &[String], setup: TapSetup) -
     // tap DROP, and every later tap appends only its DROP. Therefore accepts
     // stay ahead of every per-tap DROP even when taps start concurrently.
     ensure_input_rule(&crate::net::input_drop_rule(&tap))?;
+    if ipv6_enabled() {
+        ensure_ip6tables_drop_rule("INPUT", &crate::net::ipv6_drop_rule(&tap))?;
+    }
     Ok(())
 }
 /// Adds the current named-network peer exceptions to an existing tap.
@@ -719,12 +797,23 @@ pub fn tap_down_with_peers(id: Uuid, cfg: &NetConfig, peers: &[String]) {
             let args = args.iter().map(String::as_str).collect::<Vec<_>>();
             let _ = std::process::Command::new("iptables").args(args).output();
         }
+        if ipv6_enabled() {
+            delete_ip6tables_rule("FORWARD", &crate::net::ipv6_drop_rule(&tap));
+        }
     }
-    let input_drop = crate::net::input_drop_rule(&tap);
-    delete_iptables_rule(SHINU_INPUT_CHAIN, &input_drop);
-    // Older binaries inserted the fence directly into INPUT. Keep deleting
-    // that legacy rule so upgraded hosts converge after each VM stops.
-    delete_iptables_rule("INPUT", &input_drop);
+    {
+        let _input_chain_guard = INPUT_CHAIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let input_drop = crate::net::input_drop_rule(&tap);
+        delete_iptables_rule(SHINU_INPUT_CHAIN, &input_drop);
+        // Older binaries inserted the fence directly into INPUT. Keep deleting
+        // that legacy rule so upgraded hosts converge after each VM stops.
+        delete_iptables_rule("INPUT", &input_drop);
+        if ipv6_enabled() {
+            delete_ip6tables_rule("INPUT", &crate::net::ipv6_drop_rule(&tap));
+        }
+    }
     let _ = std::process::Command::new("ip")
         .args(["link", "del", &tap])
         .output();
@@ -2872,9 +2961,10 @@ mod reclaim_tests {
 #[cfg(test)]
 mod input_chain_tests {
     use super::{
-        SHINU_INPUT_CHAIN, input_chain_create_args, input_chain_jump_add_args,
-        input_chain_jump_check_args, input_rule_args,
+        SHINU_INPUT_CHAIN, disable_tap_ipv6_at, input_chain_create_args, input_chain_jump_add_args,
+        input_chain_jump_check_args, input_rule_args, ip6tables_drop_rule_args,
     };
+    use uuid::Uuid;
 
     #[test]
     fn chain_creation_and_input_jump_are_idempotent_argv() {
@@ -2921,6 +3011,66 @@ mod input_chain_tests {
                 "DROP".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn ip6tables_drop_rule_args_check_and_insert_at_position_one() {
+        let rule = crate::net::ipv6_drop_rule("shinu0123456789");
+        for chain in ["INPUT", "FORWARD"] {
+            let (check, add) = ip6tables_drop_rule_args(chain, &rule);
+            assert_eq!(
+                check,
+                vec![
+                    "-C".to_owned(),
+                    chain.to_owned(),
+                    "-i".to_owned(),
+                    "shinu0123456789".to_owned(),
+                    "-j".to_owned(),
+                    "DROP".to_owned(),
+                ]
+            );
+            assert_eq!(
+                add,
+                vec![
+                    "-I".to_owned(),
+                    chain.to_owned(),
+                    "1".to_owned(),
+                    "-i".to_owned(),
+                    "shinu0123456789".to_owned(),
+                    "-j".to_owned(),
+                    "DROP".to_owned(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn disable_tap_ipv6_skips_when_ipv6_sysctl_root_absent() {
+        let missing = std::env::temp_dir().join(format!("shinu-ipv6-missing-{}", Uuid::new_v4()));
+        disable_tap_ipv6_at(&missing, "shinu0123456789")
+            .expect("missing /proc/sys/net/ipv6 must be skipped");
+    }
+
+    #[test]
+    fn disable_tap_ipv6_writes_and_verifies_sysctl_or_fails_closed() {
+        let root = std::env::temp_dir().join(format!("shinu-ipv6-test-{}", Uuid::new_v4()));
+        let tap = "shinu0123456789";
+        let conf_dir = root.join("conf").join(tap);
+        std::fs::create_dir_all(&conf_dir).expect("create fake sysctl conf dir");
+        disable_tap_ipv6_at(&root, tap).expect("disable_ipv6 write and readback succeeds");
+        let written = std::fs::read_to_string(conf_dir.join("disable_ipv6"))
+            .expect("read back written disable_ipv6");
+        assert_eq!(written, "1\n");
+
+        let missing_tap_err = disable_tap_ipv6_at(&root, "shinu9999999999")
+            .expect_err("missing tap sysctl under active ipv6 root must fail closed");
+        assert!(
+            missing_tap_err
+                .to_string()
+                .contains("failed to disable IPv6")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

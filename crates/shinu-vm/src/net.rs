@@ -1,4 +1,5 @@
 use shinu_core::{Error, GUEST_BLOCKED_CIDRS, Result, parse_ipv4, parse_ipv4_cidr, parse_net_base};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// A host service that guests may call through the host-side firewall.
@@ -124,6 +125,24 @@ pub(crate) fn host_allow_rule(allow: &HostAllow) -> Vec<String> {
 
 /// Builds the input-fence rule for one tap.
 pub(crate) fn input_drop_rule(tap: &str) -> Vec<String> {
+    vec![
+        "-i".to_owned(),
+        tap.to_owned(),
+        "-j".to_owned(),
+        "DROP".to_owned(),
+    ]
+}
+
+/// Kernel sysctl root present when IPv6 is enabled in the host kernel.
+pub(crate) const PROC_NET_IPV6: &str = "/proc/sys/net/ipv6";
+
+/// Builds the sysctl path that disables IPv6 on one guest tap under `ipv6_root`.
+pub(crate) fn ipv6_disable_sysctl_path(ipv6_root: &Path, tap: &str) -> PathBuf {
+    ipv6_root.join("conf").join(tap).join("disable_ipv6")
+}
+
+/// Builds the fail-closed IPv6 drop rule for packets arriving on one guest tap.
+pub(crate) fn ipv6_drop_rule(tap: &str) -> Vec<String> {
     vec![
         "-i".to_owned(),
         tap.to_owned(),
@@ -336,8 +355,9 @@ pub(crate) fn egress_rules_with_peers(
 #[cfg(test)]
 mod network_tests {
     use super::{
-        HostAllow, NetSpec, egress_rules_with_peers, host_allow_rule, input_drop_rule, net_slot,
-        parse_host_allow, parse_net_allow, peer_rules, tap_name,
+        HostAllow, NetSpec, PROC_NET_IPV6, egress_rules_with_peers, host_allow_rule,
+        input_drop_rule, ipv6_disable_sysctl_path, ipv6_drop_rule, net_slot, parse_host_allow,
+        parse_net_allow, peer_rules, tap_name,
     };
     use crate::config::vm_config_json;
     use crate::vm::egress_rules;
@@ -551,6 +571,31 @@ mod network_tests {
     fn input_drop_rule_targets_only_the_tap() {
         assert_eq!(
             input_drop_rule("shinu0123456789"),
+            vec![
+                "-i".to_owned(),
+                "shinu0123456789".to_owned(),
+                "-j".to_owned(),
+                "DROP".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ipv6_disable_sysctl_path_targets_tap_conf() {
+        assert_eq!(
+            ipv6_disable_sysctl_path(Path::new(PROC_NET_IPV6), "shinu0123456789"),
+            Path::new("/proc/sys/net/ipv6/conf/shinu0123456789/disable_ipv6")
+        );
+        assert_eq!(
+            ipv6_disable_sysctl_path(Path::new("/tmp/ipv6"), "shinu0123456789"),
+            Path::new("/tmp/ipv6/conf/shinu0123456789/disable_ipv6")
+        );
+    }
+
+    #[test]
+    fn ipv6_drop_rule_targets_only_the_tap() {
+        assert_eq!(
+            ipv6_drop_rule("shinu0123456789"),
             vec![
                 "-i".to_owned(),
                 "shinu0123456789".to_owned(),

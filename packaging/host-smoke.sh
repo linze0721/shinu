@@ -58,6 +58,7 @@ export SHINU_NET_BASE="$NET_BASE"
 LEDGER=
 BASE_TAPS=
 BASE_IPTABLES=
+BASE_IP6TABLES=
 BASE_LOOPS=
 BASE_CGROUPS=
 BASE_PROCESSES=
@@ -66,6 +67,7 @@ BASE_INPUT_JUMP=
 BASE_INPUT_CHAIN=
 OWNED_TAPS=
 OWNED_IPTABLES=
+OWNED_IP6TABLES=
 OWNED_LOOPS=
 OWNED_CGROUPS=
 OWNED_PROCESSES=
@@ -112,6 +114,7 @@ cleanup() {
             || [ ! -f "${BASELINE_COMPLETE:-}" ] \
             || [ "$(cat "$BASELINE_COMPLETE" 2>/dev/null || printf '')" != baseline-complete-v1 ] \
             || [ ! -f "${BASE_TAPS:-}" ] || [ ! -f "${BASE_IPTABLES:-}" ] \
+            || [ ! -f "${BASE_IP6TABLES:-}" ] \
             || [ ! -f "${BASE_LOOPS:-}" ] || [ ! -f "${BASE_CGROUPS:-}" ] \
             || [ ! -f "${BASE_PROCESSES:-}" ] || [ ! -f "${BASE_INPUT_JUMP:-}" ] \
             || [ ! -f "${BASE_INPUT_CHAIN:-}" ]; then
@@ -275,6 +278,11 @@ for command in awk basename btrfs cat chmod chown cp cut curl dd df dirname e2fs
     tar tr truncate umount unshare wc; do
     command -v "$command" >/dev/null 2>&1 || fail "required command is missing: $command"
 done
+if [ -d /proc/sys/net/ipv6 ]; then
+    for command in ip6tables ip6tables-save; do
+        command -v "$command" >/dev/null 2>&1 || fail "required command is missing: $command"
+    done
+fi
 
 [ "$(id -u)" = 0 ] || fail "run as root; shinud needs KVM, loop, tap, and firewall access"
 [ -x "$SHINU_BIN" ] || fail "shinu binary is not executable: $SHINU_BIN"
@@ -395,11 +403,13 @@ BASELINE_COMPLETE=$LEDGER/baseline.complete
 BASE_INPUT_JUMP=$LEDGER/baseline.input-jump
 BASE_INPUT_CHAIN=$LEDGER/baseline.input-chain
 BASE_IPTABLES=$LEDGER/baseline.iptables
+BASE_IP6TABLES=$LEDGER/baseline.ip6tables
 BASE_LOOPS=$LEDGER/baseline.loops
 BASE_CGROUPS=$LEDGER/baseline.cgroups
 BASE_PROCESSES=$LEDGER/baseline.processes
 OWNED_TAPS=$LEDGER/owned.taps
 OWNED_IPTABLES=$LEDGER/owned.iptables
+OWNED_IP6TABLES=$LEDGER/owned.ip6tables
 OWNED_LOOPS=$LEDGER/owned.loops
 OWNED_CGROUPS=$LEDGER/owned.cgroups
 OWNED_PROCESSES=$LEDGER/owned.processes
@@ -408,6 +418,7 @@ OWNED_INPUT_CHAIN=$LEDGER/owned.input-chain
 
 : > "$OWNED_TAPS"
 : > "$OWNED_IPTABLES"
+: > "$OWNED_IP6TABLES"
 : > "$OWNED_LOOPS"
 : > "$OWNED_CGROUPS"
 : > "$OWNED_PROCESSES"
@@ -454,6 +465,7 @@ capture_host_baseline() {
     baseline_suffix=.$$
     baseline_taps_tmp="$BASE_TAPS$baseline_suffix"
     baseline_iptables_tmp="$BASE_IPTABLES$baseline_suffix"
+    baseline_ip6tables_tmp="$BASE_IP6TABLES$baseline_suffix"
     baseline_loops_tmp="$BASE_LOOPS$baseline_suffix"
     baseline_cgroups_tmp="$BASE_CGROUPS$baseline_suffix"
     baseline_processes_tmp="$BASE_PROCESSES$baseline_suffix"
@@ -461,7 +473,7 @@ capture_host_baseline() {
     baseline_chain_tmp="$BASE_INPUT_CHAIN$baseline_suffix"
     baseline_marker_tmp="$BASELINE_COMPLETE$baseline_suffix"
     rm -f "$BASELINE_COMPLETE" "$baseline_marker_tmp" \
-        "$baseline_taps_tmp" "$baseline_iptables_tmp" "$baseline_loops_tmp" \
+        "$baseline_taps_tmp" "$baseline_iptables_tmp" "$baseline_ip6tables_tmp" "$baseline_loops_tmp" \
         "$baseline_cgroups_tmp" "$baseline_processes_tmp" "$baseline_jump_tmp" "$baseline_chain_tmp"
     if ! ip -o link show > "$baseline_taps_tmp" 2> "$LEDGER/baseline.ip.stderr"; then
         printf 'host-smoke: could not capture link baseline\n' >&2
@@ -470,6 +482,14 @@ capture_host_baseline() {
     if ! iptables-save > "$baseline_iptables_tmp" 2> "$LEDGER/baseline.iptables.stderr"; then
         printf 'host-smoke: could not capture iptables baseline\n' >&2
         return 1
+    fi
+    if [ -d /proc/sys/net/ipv6 ]; then
+        if ! ip6tables-save > "$baseline_ip6tables_tmp" 2> "$LEDGER/baseline.ip6tables.stderr"; then
+            printf 'host-smoke: could not capture ip6tables baseline\n' >&2
+            return 1
+        fi
+    else
+        : > "$baseline_ip6tables_tmp"
     fi
     if ! losetup -a > "$baseline_loops_tmp" 2> "$LEDGER/baseline.losetup.stderr"; then
         printf 'host-smoke: could not capture loop baseline\n' >&2
@@ -490,6 +510,7 @@ capture_host_baseline() {
     grep -F -- ':SHINU-INPUT ' "$baseline_iptables_tmp" > "$baseline_chain_tmp" || :
     if ! mv -f "$baseline_taps_tmp" "$BASE_TAPS" \
         || ! mv -f "$baseline_iptables_tmp" "$BASE_IPTABLES" \
+        || ! mv -f "$baseline_ip6tables_tmp" "$BASE_IP6TABLES" \
         || ! mv -f "$baseline_loops_tmp" "$BASE_LOOPS" \
         || ! mv -f "$baseline_cgroups_tmp" "$BASE_CGROUPS" \
         || ! mv -f "$baseline_processes_tmp" "$BASE_PROCESSES" \
@@ -677,6 +698,23 @@ record_owned_resources() {
             grep -F -- ':SHINU-INPUT ' "$LEDGER/current.iptables" > "$OWNED_INPUT_CHAIN" || :
         fi
     fi
+    if [ -d /proc/sys/net/ipv6 ]; then
+        if ! ip6tables-save > "$LEDGER/current.ip6tables" 2> "$LEDGER/current.ip6tables.stderr"; then
+            record_ok=0
+        else
+            for owned_tap in $(cat "$OWNED_TAPS"); do
+                while IFS= read -r owned_rule; do
+                    case "$owned_rule" in
+                        *"$owned_tap"*)
+                            if ! grep -Fqx -- "$owned_rule" "$BASE_IP6TABLES" >/dev/null 2>&1; then
+                                append_unique "$OWNED_IP6TABLES" "$owned_rule"
+                            fi
+                            ;;
+                    esac
+                done < "$LEDGER/current.ip6tables"
+            done
+        fi
+    fi
     if ! losetup -a > "$LEDGER/current.loops" 2> "$LEDGER/current.loops.stderr"; then
         record_ok=0
     else
@@ -773,6 +811,33 @@ remove_owned_firewall() {
                 break
             fi
         done
+    fi
+    if [ -d /proc/sys/net/ipv6 ] && [ -s "$OWNED_IP6TABLES" ]; then
+        while IFS= read -r firewall_rule; do
+            case "$firewall_rule" in
+                -A\ *) ;;
+                *) continue ;;
+            esac
+            while :; do
+                if ! ip6tables-save > "$LEDGER/remove.ip6tables" 2> "$LEDGER/remove.ip6tables.stderr"; then
+                    cleanup_ok=0
+                    break
+                fi
+                if ! grep -Fqx -- "$firewall_rule" "$LEDGER/remove.ip6tables" >/dev/null 2>&1; then
+                    break
+                fi
+                set -- $firewall_rule
+                if [ "${1:-}" != -A ]; then
+                    cleanup_ok=0
+                    break
+                fi
+                shift
+                if ! ip6tables -w 5 -D "$@" >/dev/null 2>&1; then
+                    cleanup_ok=0
+                    break
+                fi
+            done
+        done < "$OWNED_IP6TABLES"
     fi
 }
 
@@ -895,6 +960,15 @@ verify_owned_resources() {
     fi
     if [ -s "$OWNED_INPUT_CHAIN" ]; then
         grep -Fq ':SHINU-INPUT ' "$LEDGER/verify.iptables" >/dev/null 2>&1 && cleanup_ok=0
+    fi
+    if [ -d /proc/sys/net/ipv6 ]; then
+        if ! ip6tables-save > "$LEDGER/verify.ip6tables" 2> "$LEDGER/verify.ip6tables.stderr"; then
+            cleanup_ok=0
+        elif [ -s "$OWNED_IP6TABLES" ]; then
+            while IFS= read -r owned_rule; do
+                grep -Fqx -- "$owned_rule" "$LEDGER/verify.ip6tables" >/dev/null 2>&1 && cleanup_ok=0
+            done < "$OWNED_IP6TABLES"
+        fi
     fi
     if [ -s "$OWNED_TAPS" ]; then
         while IFS= read -r owned_tap; do

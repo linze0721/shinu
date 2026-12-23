@@ -1,5 +1,4 @@
 use serde_json::{Map, Value, json};
-use shinu::shell_quote_word;
 use shinu_client::{Client, Endpoint, Response};
 use std::env;
 use std::fmt::Write as _;
@@ -100,29 +99,19 @@ impl Server {
             }
             "shinu_write_file" => {
                 let space = required_string(arguments, "space")?;
-                let path = required_string(arguments, "path")?;
+                let path = required_absolute_path(arguments, "path")?;
                 let content = required_text(arguments, "content")?;
-                let command = vec![
-                    "sh".to_string(),
-                    "-c".to_string(),
-                    format!("cat > {}", shell_quote_word(path)),
-                ];
                 let request_path = format!(
-                    "/v1/spaces/{}/exec",
-                    shinu_client::encode_path_segment(space)
+                    "/v1/spaces/{}/push?path={}",
+                    shinu_client::encode_path_segment(space),
+                    shinu_client::encode_query_value(path)
                 );
-                let response = request_checked_json(
-                    &client,
-                    "POST",
-                    &request_path,
-                    Some(json!({ "cmd": command, "stdin": content })),
-                )?;
-                aggregate_exec(&response.body)
+                request_raw_upload(&client, &request_path, content.as_bytes())
             }
             "shinu_read_file" => {
                 let space = required_string(arguments, "space")?;
                 let path = required_string(arguments, "path")?;
-                let command = vec!["cat".to_string(), path.to_owned()];
+                let command = vec!["cat".to_string(), "--".to_string(), path.to_owned()];
                 let request_path = format!(
                     "/v1/spaces/{}/exec",
                     shinu_client::encode_path_segment(space)
@@ -302,6 +291,25 @@ fn request_text(
     shinu_client::body_text(&response.body).map_err(|error| error.to_string())
 }
 
+fn request_raw_upload(client: &Client, path: &str, body: &[u8]) -> Result<String, String> {
+    let length = u64::try_from(body.len()).map_err(|error| error.to_string())?;
+    let mut stream = client
+        .start_request("POST", path, length, false)
+        .map_err(|error| error.to_string())?;
+    if !body.is_empty() {
+        stream.write_all(body).map_err(|error| error.to_string())?;
+    }
+    stream.flush().map_err(|error| error.to_string())?;
+    let mut response = Client::read_response(stream).map_err(|error| error.to_string())?;
+    let status = response.head().status;
+    let is_success = response.head().is_success();
+    let response_body = response.read_body().map_err(|error| error.to_string())?;
+    if !is_success {
+        return Err(shinu_client::Error::http(status, response_body).to_string());
+    }
+    shinu_client::body_text(&response_body).map_err(|error| error.to_string())
+}
+
 fn request_structured_json(
     client: &Client,
     method: &str,
@@ -321,6 +329,19 @@ fn required_string<'a>(arguments: &'a Map<String, Value>, field: &str) -> Result
     } else {
         Ok(value)
     }
+}
+
+fn required_absolute_path<'a>(
+    arguments: &'a Map<String, Value>,
+    field: &str,
+) -> Result<&'a str, String> {
+    let value = required_string(arguments, field)?;
+    if !value.starts_with('/') {
+        return Err(format!(
+            "argument {field} must be an absolute path starting with '/'"
+        ));
+    }
+    Ok(value)
 }
 
 fn required_uuid(arguments: &Map<String, Value>, field: &str) -> Result<Uuid, String> {
@@ -640,7 +661,7 @@ fn validate_arguments(name: &str, arguments: &Map<String, Value>) -> Result<(), 
         }
         "shinu_write_file" => {
             required_string(arguments, "space")?;
-            required_string(arguments, "path")?;
+            required_absolute_path(arguments, "path")?;
             required_text(arguments, "content")?;
             Ok(())
         }
@@ -918,7 +939,7 @@ fn tool_definitions() -> Vec<Value> {
             "description": "向 space 写入文本文件；此工具仅支持 JSON 文本内容，不适合二进制载荷，二进制请使用 CLI shinu push。",
             "inputSchema": schema(json!({
                 "space": {"type": "string", "minLength": 1, "description": "目标 space。"},
-                "path": {"type": "string", "minLength": 1, "description": "guest 内目标文件路径。"},
+                "path": {"type": "string", "minLength": 1, "pattern": "^/", "description": "guest 内目标文件的绝对路径（必须以 / 开头）。"},
                 "content": {"type": "string", "description": "要写入的文本内容；不支持二进制数据。"}
             }), &["space", "path", "content"]),
         }),
@@ -2134,6 +2155,204 @@ mod tests {
         };
         let response = dispatch(&server, request, json!(1));
         assert_eq!(response["error"]["code"], json!(-32602));
+    }
+
+    fn dispatch_with_raw_server(
+        name: &str,
+        arguments: Value,
+        status_line: &str,
+        content_type: &str,
+        response_bytes: Vec<u8>,
+    ) -> (Value, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let status_line = status_line.to_owned();
+        let content_type = content_type.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept MCP request");
+            let mut request = Vec::new();
+            loop {
+                let mut byte = [0_u8; 1];
+                std::io::Read::read_exact(&mut stream, &mut byte).expect("read request header");
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let header = std::str::from_utf8(&request).expect("request header UTF-8");
+            let content_length = header
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().expect("content length"))
+                })
+                .unwrap_or(0);
+            let mut body = vec![0_u8; content_length];
+            std::io::Read::read_exact(&mut stream, &mut body).expect("read request body");
+            request.extend_from_slice(&body);
+            let response_header = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_bytes.len()
+            );
+            std::io::Write::write_all(&mut stream, response_header.as_bytes())
+                .expect("write response header");
+            std::io::Write::write_all(&mut stream, &response_bytes).expect("write response body");
+            request
+        });
+
+        let server = Server {
+            endpoint: format!("http://{address}"),
+            token: Some("test-token".to_owned()),
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let request = request.as_object().expect("MCP request object");
+        let response = dispatch(&server, request, json!(1));
+        let raw_request =
+            String::from_utf8(handle.join().expect("test server thread")).expect("request UTF-8");
+        (response, raw_request)
+    }
+
+    #[test]
+    fn write_file_routes_through_push_and_supports_empty_content() {
+        let (response, raw_request) = dispatch_with_raw_server(
+            "shinu_write_file",
+            json!({"space": "dev", "path": "/tmp/hello world.txt", "content": "hello\nworld"}),
+            "200 OK",
+            "application/json",
+            br#"{"path":"/tmp/hello world.txt","bytes":11}"#.to_vec(),
+        );
+        let (header, body) = raw_request
+            .split_once("\r\n\r\n")
+            .expect("HTTP request framing");
+        assert_eq!(
+            header.lines().next(),
+            Some("POST /v1/spaces/dev/push?path=%2Ftmp%2Fhello%20world.txt HTTP/1.1")
+        );
+        assert!(
+            !header
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("content-type:")),
+            "raw /push upload must not send a JSON Content-Type header"
+        );
+        assert!(header.lines().any(|line| line == "Content-Length: 11"));
+        assert_eq!(body, "hello\nworld");
+        assert_eq!(response["result"]["isError"], json!(false));
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            json!(r#"{"path":"/tmp/hello world.txt","bytes":11}"#)
+        );
+
+        let (empty_response, empty_request) = dispatch_with_raw_server(
+            "shinu_write_file",
+            json!({"space": "dev", "path": "/tmp/empty", "content": ""}),
+            "200 OK",
+            "application/json",
+            br#"{"path":"/tmp/empty","bytes":0}"#.to_vec(),
+        );
+        let (empty_header, empty_body) = empty_request
+            .split_once("\r\n\r\n")
+            .expect("HTTP request framing");
+        assert_eq!(
+            empty_header.lines().next(),
+            Some("POST /v1/spaces/dev/push?path=%2Ftmp%2Fempty HTTP/1.1")
+        );
+        assert!(empty_header.lines().any(|line| line == "Content-Length: 0"));
+        assert_eq!(empty_body, "");
+        assert_eq!(empty_response["result"]["isError"], json!(false));
+    }
+
+    #[test]
+    fn write_file_maps_non_2xx_push_errors_to_tool_is_error() {
+        let (response, _) = dispatch_with_raw_server(
+            "shinu_write_file",
+            json!({"space": "dev", "path": "/no/such/dir/file", "content": "data"}),
+            "400 Bad Request",
+            "application/json",
+            br#"{"error":"sh: can't create /no/such/dir/file: nonexistent directory"}"#.to_vec(),
+        );
+        assert_eq!(response["result"]["isError"], json!(true));
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error tool text");
+        assert!(text.contains("HTTP 400"));
+        assert!(text.contains("nonexistent directory"));
+    }
+
+    #[test]
+    fn write_file_rejects_relative_paths_and_advertises_absolute_path_schema() {
+        for invalid_path in ["relative/path.txt", "./note.txt", " /tmp/leading-space"] {
+            assert!(
+                validate_arguments(
+                    "shinu_write_file",
+                    &arguments(json!({"space": "dev", "path": invalid_path, "content": "ok"}))
+                )
+                .is_err(),
+                "relative path {invalid_path:?} must be rejected"
+            );
+        }
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {
+                "name": "shinu_write_file",
+                "arguments": {"space": "dev", "path": "relative.txt", "content": "ok"}
+            }
+        });
+        let request = request.as_object().expect("request object");
+        let server = Server {
+            endpoint: shinu_client::DEFAULT_ENDPOINT.to_owned(),
+            token: None,
+        };
+        let response = dispatch(&server, request, json!(1));
+        assert_eq!(response["error"]["code"], json!(-32602));
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("absolute path"))
+        );
+
+        let definitions = tool_definitions();
+        let write_def = definitions
+            .iter()
+            .find(|definition| definition["name"] == "shinu_write_file")
+            .expect("shinu_write_file definition");
+        assert_eq!(
+            write_def["inputSchema"]["properties"]["path"]["pattern"],
+            json!("^/")
+        );
+    }
+
+    #[test]
+    fn read_file_uses_option_separator_for_leading_hyphen_paths() {
+        let (response, raw_request) = dispatch_with_raw_server(
+            "shinu_read_file",
+            json!({"space": "dev", "path": "-leading-hyphen.txt"}),
+            "200 OK",
+            "application/x-ndjson",
+            b"{\"stream\":\"stdout\",\"data\":\"contents\\n\"}\n{\"exit\":0}\n".to_vec(),
+        );
+        let (header, body) = raw_request
+            .split_once("\r\n\r\n")
+            .expect("HTTP request framing");
+        assert_eq!(
+            header.lines().next(),
+            Some("POST /v1/spaces/dev/exec HTTP/1.1")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(body).expect("request JSON"),
+            json!({"cmd": ["cat", "--", "-leading-hyphen.txt"]})
+        );
+        assert_eq!(response["result"]["isError"], json!(false));
+        assert_eq!(
+            response["result"]["content"][0]["text"],
+            json!("contents\n")
+        );
     }
 
     #[test]

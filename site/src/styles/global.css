@@ -19,6 +19,10 @@
      jade-700   on canvas   6.87:1
      white      on jade-600 5.07:1   (AA on the primary control)
      ink        on jade-100 14.03:1
+   Non-text boundaries and graphics (WCAG 2.2 SC 1.4.11 >= 3.0:1):
+     control-edge        #7b8490 on surface 3.79:1 / canvas 3.56:1 / sunken 3.40:1
+     control-edge-accent #2f9b73 on surface 3.47:1 / canvas 3.26:1 / jade-50 3.17:1
+     graphic-edge        #818a96 on surface 3.49:1
 */
 
 @import "tailwindcss";
@@ -43,6 +47,11 @@
   /* hairlines and edges */
   --color-edge: #e6e9ec;
   --color-edge-strong: #d6dbe0;
+
+  /* semantic non-text contrast boundaries and graphics (WCAG 2.2 SC 1.4.11) */
+  --color-control-edge: #7b8490;
+  --color-control-edge-accent: #2f9b73;
+  --color-graphic-edge: #818a96;
 
   /* jade: the single accent, locked page-wide */
   --color-jade-50: #edf7f2;

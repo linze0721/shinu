@@ -5,7 +5,7 @@ import { brand, hero, repo } from "../content/facts";
 const ctaPrimary =
   "press inline-flex items-center gap-2 rounded-full bg-jade-600 px-6 py-3 text-sm font-medium text-white shadow-[0_1px_2px_rgba(25,29,35,0.04)] hover:bg-jade-700";
 const ctaSecondary =
-  "press inline-flex items-center gap-2 rounded-full border border-edge-strong bg-surface px-6 py-3 text-sm font-medium text-ink-soft hover:border-jade-300 hover:text-ink";
+  "press inline-flex items-center gap-2 rounded-full border border-control-edge bg-surface px-6 py-3 text-sm font-medium text-ink-soft hover:border-control-edge-accent hover:text-ink";
 ---
 
 <section id="top" class="shell">
@@ -70,23 +70,22 @@ const ctaSecondary =
           <polyline
             points="40,120 100,120 160,120"
             fill="none"
-            stroke="var(--color-edge-strong)"
+            stroke="var(--color-graphic-edge)"
             stroke-width="1.5"></polyline>
 
           <!-- branch carried forward from the fork -->
           <path
             d="M 160 120 C 200 120 200 60 240 60 L 360 60"
             fill="none"
-            stroke="var(--color-edge-strong)"
+            stroke="var(--color-graphic-edge)"
             stroke-width="1.5"></path>
           <!-- branch left behind -->
           <path
             d="M 160 120 C 200 120 200 180 240 180 L 360 180"
             fill="none"
-            stroke="var(--color-edge-strong)"
+            stroke="var(--color-graphic-edge)"
             stroke-width="1.5"
-            stroke-dasharray="3 5"
-            opacity="0.6"></path>
+            stroke-dasharray="3 5"></path>
           <!-- the path you are on, after the return -->
           <line
             x1="160"
@@ -97,7 +96,7 @@ const ctaSecondary =
             stroke-width="1.5"></line>
 
           <!-- moments -->
-          <g fill="var(--color-surface)" stroke="var(--color-edge-strong)" stroke-width="1.5">
+          <g fill="var(--color-surface)" stroke="var(--color-graphic-edge)" stroke-width="1.5">
             <circle cx="40" cy="120" r="3.5"></circle>
             <circle cx="100" cy="120" r="3.5"></circle>
             <circle cx="300" cy="60" r="3.5"></circle>
@@ -112,9 +111,8 @@ const ctaSecondary =
             cy="120"
             r="9"
             fill="none"
-            stroke="var(--color-jade-600)"
-            stroke-width="1"
-            opacity="0.5"></circle>
+            stroke="var(--color-control-edge-accent)"
+            stroke-width="1"></circle>
           <circle cx="160" cy="120" r="4" fill="var(--color-jade-600)"></circle>
 
           <!-- now -->

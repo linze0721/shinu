@@ -404,41 +404,114 @@ fn ensure_input_chain() -> Result<()> {
     ensure_iptables_rule(&check, &add)
 }
 
-fn input_rule_args(rule: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut check = vec!["-C".to_owned(), SHINU_INPUT_CHAIN.to_owned()];
-    check.extend(rule.iter().cloned());
-    let mut add = vec!["-A".to_owned(), SHINU_INPUT_CHAIN.to_owned()];
-    add.extend(rule.iter().cloned());
-    (check, add)
+fn iptables_args(prefix: &[&str], rule: &[String]) -> Vec<String> {
+    prefix
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .chain(rule.iter().cloned())
+        .collect()
 }
 
-fn ensure_input_rule(rule: &[String]) -> Result<()> {
-    let (check, add) = input_rule_args(rule);
+fn ensure_owned_rule((check, add): (Vec<String>, Vec<String>)) -> Result<()> {
     let check = check.iter().map(String::as_str).collect::<Vec<_>>();
     let add = add.iter().map(String::as_str).collect::<Vec<_>>();
     ensure_iptables_rule(&check, &add)
 }
 
-fn delete_iptables_rule(chain: &str, rule: &[String]) {
-    let mut args = vec![
-        "-w".to_owned(),
-        "5".to_owned(),
-        "-D".to_owned(),
-        chain.to_owned(),
-    ];
-    args.extend(rule.iter().cloned());
+fn run_iptables_best_effort(args: &[String]) {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let _ = run_command("iptables", &args);
 }
 
+fn input_rule_args(rule: &[String]) -> (Vec<String>, Vec<String>) {
+    (
+        iptables_args(&["-C", SHINU_INPUT_CHAIN], rule),
+        iptables_args(&["-A", SHINU_INPUT_CHAIN], rule),
+    )
+}
+
+fn ensure_input_rule(rule: &[String]) -> Result<()> {
+    ensure_owned_rule(input_rule_args(rule))
+}
+
+fn delete_iptables_rule_args(chain: &str, rule: &[String]) -> Vec<String> {
+    iptables_args(&["-w", "5", "-D", chain], rule)
+}
+
+fn delete_iptables_rule(chain: &str, rule: &[String]) {
+    run_iptables_best_effort(&delete_iptables_rule_args(chain, rule));
+}
+
+fn forward_rule_args(rule: &[String], position: usize) -> (Vec<String>, Vec<String>) {
+    let position = position.to_string();
+    (
+        iptables_args(&["-C", "FORWARD"], rule),
+        iptables_args(&["-I", "FORWARD", &position], rule),
+    )
+}
+
 fn ensure_forward_rule(rule: &[String], position: usize) -> Result<()> {
-    let mut check = vec!["-C".to_owned(), "FORWARD".to_owned()];
-    check.extend(rule.iter().cloned());
-    let check = check.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut add = vec!["-I".to_owned(), "FORWARD".to_owned(), position.to_string()];
-    add.extend(rule.iter().cloned());
-    let add = add.iter().map(String::as_str).collect::<Vec<_>>();
-    ensure_iptables_rule(&check, &add)
+    ensure_owned_rule(forward_rule_args(rule, position))
+}
+
+fn nat_postrouting_rule_args(rule: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    (
+        iptables_args(&["-t", "nat", "-C", "POSTROUTING"], rule),
+        iptables_args(&["-t", "nat", "-A", "POSTROUTING"], rule),
+        iptables_args(&["-w", "5", "-t", "nat", "-D", "POSTROUTING"], rule),
+    )
+}
+
+fn ensure_nat_postrouting_rule(rule: &[String]) -> Result<()> {
+    let (check, add, _) = nat_postrouting_rule_args(rule);
+    ensure_owned_rule((check, add))
+}
+
+fn delete_nat_postrouting_rule(rule: &[String]) {
+    let (_, _, delete) = nat_postrouting_rule_args(rule);
+    run_iptables_best_effort(&delete);
+}
+
+fn nat_masquerade_rule(network_cidr: &str, uplink: &str) -> Vec<String> {
+    iptables_args(&["-s", network_cidr, "-o", uplink, "-j", "MASQUERADE"], &[])
+}
+
+fn forward_egress_rule(tap: &str, uplink: &str) -> Vec<String> {
+    iptables_args(&["-i", tap, "-o", uplink, "-j", "ACCEPT"], &[])
+}
+
+fn forward_return_rule(tap: &str, uplink: &str) -> Vec<String> {
+    let state = [
+        "-m",
+        "state",
+        "--state",
+        "RELATED,ESTABLISHED",
+        "-j",
+        "ACCEPT",
+    ];
+    iptables_args(&["-i", uplink, "-o", tap], &state.map(str::to_owned))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TapAddressing {
+    tap: String,
+    host: String,
+    host_cidr: String,
+    network_cidr: String,
+}
+
+impl TapAddressing {
+    fn for_space(id: Uuid, cfg: &NetConfig) -> Self {
+        let [a, b] = cfg.base;
+        let (third, fourth_base) = crate::net::net_slot(id);
+        let host = format!("{a}.{b}.{third}.{}", fourth_base + 1);
+        Self {
+            tap: crate::net::tap_name(id),
+            host_cidr: format!("{host}/30"),
+            host,
+            network_cidr: format!("{a}.{b}.{third}.{fourth_base}/30"),
+        }
+    }
 }
 
 /// Creates one tap, address, and forwarding/NAT rule set for this VM.
@@ -461,18 +534,12 @@ fn configure_tap(id: Uuid, cfg: &NetConfig, peers: &[String], setup: TapSetup) -
     if !cfg.enabled {
         return Ok(());
     }
-    let tap = crate::net::tap_name(id);
-    let (third, fourth_base) = crate::net::net_slot(id);
-    let network = format!("{}.{}.{}.{}", cfg.base[0], cfg.base[1], third, fourth_base);
-    let host = format!(
-        "{}.{}.{}.{}",
-        cfg.base[0],
-        cfg.base[1],
-        third,
-        fourth_base + 1
-    );
-    let host_cidr = format!("{host}/30");
-    let network_cidr = format!("{network}/30");
+    let TapAddressing {
+        tap,
+        host,
+        host_cidr,
+        network_cidr,
+    } = TapAddressing::for_space(id, cfg);
 
     ensure_address_free(id, &tap, &host_cidr)?;
     // A restored VMM already owns its TAP fd; TUNSETIFF would return EBUSY.
@@ -487,87 +554,12 @@ fn configure_tap(id: Uuid, cfg: &NetConfig, peers: &[String], setup: TapSetup) -
     ensure_address_free(id, &tap, &host_cidr)?;
     require_success("ip", &["link", "set", &tap, "up"])?;
 
-    let nat_check = [
-        "-t",
-        "nat",
-        "-C",
-        "POSTROUTING",
-        "-s",
-        &network_cidr,
-        "-o",
-        &cfg.uplink,
-        "-j",
-        "MASQUERADE",
-    ];
-    let nat_add = [
-        "-t",
-        "nat",
-        "-A",
-        "POSTROUTING",
-        "-s",
-        &network_cidr,
-        "-o",
-        &cfg.uplink,
-        "-j",
-        "MASQUERADE",
-    ];
-    ensure_iptables_rule(&nat_check, &nat_add)?;
+    ensure_nat_postrouting_rule(&nat_masquerade_rule(&network_cidr, &cfg.uplink))?;
 
     {
         let _forward_chain_guard = lock_forward_chain();
-        let forward_out_check = [
-            "-C",
-            "FORWARD",
-            "-i",
-            &tap,
-            "-o",
-            &cfg.uplink,
-            "-j",
-            "ACCEPT",
-        ];
-        let forward_out_add = [
-            "-I",
-            "FORWARD",
-            "1",
-            "-i",
-            &tap,
-            "-o",
-            &cfg.uplink,
-            "-j",
-            "ACCEPT",
-        ];
-        ensure_iptables_rule(&forward_out_check, &forward_out_add)?;
-
-        let forward_in_check = [
-            "-C",
-            "FORWARD",
-            "-i",
-            &cfg.uplink,
-            "-o",
-            &tap,
-            "-m",
-            "state",
-            "--state",
-            "RELATED,ESTABLISHED",
-            "-j",
-            "ACCEPT",
-        ];
-        let forward_in_add = [
-            "-I",
-            "FORWARD",
-            "1",
-            "-i",
-            &cfg.uplink,
-            "-o",
-            &tap,
-            "-m",
-            "state",
-            "--state",
-            "RELATED,ESTABLISHED",
-            "-j",
-            "ACCEPT",
-        ];
-        ensure_iptables_rule(&forward_in_check, &forward_in_add)?;
+        ensure_forward_rule(&forward_egress_rule(&tap, &cfg.uplink), 1)?;
+        ensure_forward_rule(&forward_return_rule(&tap, &cfg.uplink), 1)?;
         // Insert after the broad forwarding rules so these entries end up
         // ahead of the unconditional tap-to-uplink ACCEPT.
         for (position, rule) in crate::net::egress_rules_with_peers(&tap, &host, &cfg.allow, peers)
@@ -625,15 +617,7 @@ pub fn remove_peer_rules(id: Uuid, cfg: &NetConfig, peers: &[String]) {
     let _forward_chain_guard = lock_forward_chain();
     for peer in peers {
         let rule = crate::net::peer_rule(&tap, peer);
-        let mut args = vec![
-            "-w".to_owned(),
-            "5".to_owned(),
-            "-D".to_owned(),
-            "FORWARD".to_owned(),
-        ];
-        args.extend(rule);
-        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-        let _ = std::process::Command::new("iptables").args(args).output();
+        delete_iptables_rule("FORWARD", &rule);
     }
 }
 
@@ -647,77 +631,19 @@ pub fn tap_down_with_peers(id: Uuid, cfg: &NetConfig, peers: &[String]) {
     if !cfg.enabled {
         return;
     }
-    let tap = crate::net::tap_name(id);
-    let (third, fourth_base) = crate::net::net_slot(id);
-    let network = format!("{}.{}.{}.{}", cfg.base[0], cfg.base[1], third, fourth_base);
-    let network_cidr = format!("{network}/30");
-    let gateway = format!(
-        "{}.{}.{}.{}",
-        cfg.base[0],
-        cfg.base[1],
-        third,
-        fourth_base + 1
-    );
-    let _ = std::process::Command::new("iptables")
-        .args([
-            "-w",
-            "5",
-            "-t",
-            "nat",
-            "-D",
-            "POSTROUTING",
-            "-s",
-            &network_cidr,
-            "-o",
-            &cfg.uplink,
-            "-j",
-            "MASQUERADE",
-        ])
-        .output();
+    let TapAddressing {
+        tap,
+        host,
+        network_cidr,
+        ..
+    } = TapAddressing::for_space(id, cfg);
+    delete_nat_postrouting_rule(&nat_masquerade_rule(&network_cidr, &cfg.uplink));
     {
         let _forward_chain_guard = lock_forward_chain();
-        let _ = std::process::Command::new("iptables")
-            .args([
-                "-w",
-                "5",
-                "-D",
-                "FORWARD",
-                "-i",
-                &tap,
-                "-o",
-                &cfg.uplink,
-                "-j",
-                "ACCEPT",
-            ])
-            .output();
-        let _ = std::process::Command::new("iptables")
-            .args([
-                "-w",
-                "5",
-                "-D",
-                "FORWARD",
-                "-i",
-                &cfg.uplink,
-                "-o",
-                &tap,
-                "-m",
-                "state",
-                "--state",
-                "RELATED,ESTABLISHED",
-                "-j",
-                "ACCEPT",
-            ])
-            .output();
-        for rule in crate::net::egress_rules_with_peers(&tap, &gateway, &cfg.allow, peers) {
-            let mut args = vec![
-                "-w".to_owned(),
-                "5".to_owned(),
-                "-D".to_owned(),
-                "FORWARD".to_owned(),
-            ];
-            args.extend(rule);
-            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-            let _ = std::process::Command::new("iptables").args(args).output();
+        delete_iptables_rule("FORWARD", &forward_egress_rule(&tap, &cfg.uplink));
+        delete_iptables_rule("FORWARD", &forward_return_rule(&tap, &cfg.uplink));
+        for rule in crate::net::egress_rules_with_peers(&tap, &host, &cfg.allow, peers) {
+            delete_iptables_rule("FORWARD", &rule);
         }
     }
     let input_drop = crate::net::input_drop_rule(&tap);
@@ -2920,6 +2846,78 @@ mod input_chain_tests {
                 "-j".to_owned(),
                 "DROP".to_owned(),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tap_firewall_tests {
+    use super::*;
+
+    fn argv(command: &str) -> Vec<String> {
+        command
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn tap_addressing_derives_consistent_subnet_and_gateway() {
+        let id = Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdef").expect("valid uuid");
+        let cfg = NetConfig {
+            enabled: true,
+            base: [172, 31],
+            allow: Vec::new(),
+            host_allow: Vec::new(),
+            uplink: "eth0".to_owned(),
+        };
+        assert_eq!(
+            TapAddressing::for_space(id, &cfg),
+            TapAddressing {
+                tap: "shinu0123456789".to_owned(),
+                host: "172.31.4.141".to_owned(),
+                host_cidr: "172.31.4.141/30".to_owned(),
+                network_cidr: "172.31.4.140/30".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn core_nat_and_forward_rules_build_exact_check_add_and_delete_argv() {
+        let nat = nat_masquerade_rule("172.31.4.140/30", "eth0");
+        assert_eq!(
+            nat_postrouting_rule_args(&nat),
+            (
+                argv("-t nat -C POSTROUTING -s 172.31.4.140/30 -o eth0 -j MASQUERADE"),
+                argv("-t nat -A POSTROUTING -s 172.31.4.140/30 -o eth0 -j MASQUERADE"),
+                argv("-w 5 -t nat -D POSTROUTING -s 172.31.4.140/30 -o eth0 -j MASQUERADE"),
+            )
+        );
+
+        let forward_tuple = |rule: &[String]| {
+            let (check, add) = forward_rule_args(rule, 1);
+            (check, add, delete_iptables_rule_args("FORWARD", rule))
+        };
+
+        let egress = forward_egress_rule("shinu0123456789", "eth0");
+        assert_eq!(
+            forward_tuple(&egress),
+            (
+                argv("-C FORWARD -i shinu0123456789 -o eth0 -j ACCEPT"),
+                argv("-I FORWARD 1 -i shinu0123456789 -o eth0 -j ACCEPT"),
+                argv("-w 5 -D FORWARD -i shinu0123456789 -o eth0 -j ACCEPT"),
+            )
+        );
+
+        let ret = forward_return_rule("shinu0123456789", "eth0");
+        let state = "-i eth0 -o shinu0123456789 -m state --state RELATED,ESTABLISHED -j ACCEPT";
+        assert_eq!(
+            forward_tuple(&ret),
+            (
+                argv(&format!("-C FORWARD {state}")),
+                argv(&format!("-I FORWARD 1 {state}")),
+                argv(&format!("-w 5 -D FORWARD {state}")),
+            )
         );
     }
 }

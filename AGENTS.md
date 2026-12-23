@@ -80,10 +80,11 @@ graph TD
 - **Concurrency & Locking Discipline** — `shinud` uses thread-per-connection concurrency with `shinu_store::registry::Registry` (`crates/shinu-store/src/registry.rs`). Locking follows a multi-tier model:
   1. Per-space lock (`Arc<Mutex<()>>` via `Registry::space_lock`): serializes long-running VM and space-scoped job operations.
   2. Optional per-job/checkpoint lock: serializes operations on one job or checkpoint.
-  3. Global state lock (`Registry::state_lock`): serializes SQLite transactions and state modifications.
-  4. Database connection lock (`Mutex<Connection>`): serializes SQLite access.
+  3. Per-project admission lock (`Arc<Mutex<()>>` via `Registry::project_lock`): serializes quota probes (`btrfs` / `/proc`) and state commits for one project without blocking unrelated projects.
+  4. Global state lock (`Registry::state_lock`): serializes SQLite transactions and state modifications.
+  5. Database connection lock (`Mutex<Connection>`): serializes SQLite access.
   
-  **Lock Order Invariant**: Space-scoped paths acquire space → optional job/checkpoint → state → database connection. Job-monitor paths acquire job → state → database connection. Template create/delete/fork state transitions resolve project-scoped references under state → database connection and template fork releases those locks before CoW/VM work. Never hold state or database locks across long disk CoW, subprocess, VM, or network operations.
+  **Lock Order Invariant**: Space-scoped paths acquire space → optional job/checkpoint → per-project admission → state → database connection. Job-monitor paths acquire job → state → database connection. Template create/delete/fork state transitions resolve project-scoped references under state → database connection and template fork releases those locks before CoW/VM work. Never hold state or database locks across long disk CoW, `btrfs` or `/proc` probes, subprocess, VM, or network operations.
 
 ## Key Directories
 
@@ -268,7 +269,7 @@ CLI Subcommand Surface (`src/bin/shinu.rs:33-177`):
 
 ## Code Conventions & Common Patterns
 
-- **Quota Check Before Mutation Inside State Lock** — Space and disk quota calculations (`quota::check_space_limit` / `check_disk_limit`) MUST be evaluated atomically inside `update_state_with_quota` before applying database writes. Performing quota checks outside the state lock allows concurrent requests to race past tenant ceilings.
+- **Quota Check Serialized Per Project Outside Global Locks** — Space, disk, and running-VM quota calculations (`quota::check_space_limit`, `check_disk_limit`, `check_running_limit`) serialize under `Registry::project_lock` while running `btrfs` and `/proc` probes outside `lock_state` and `lock_db`, then acquire global locks only to validate and commit state changes. Running-VM starts reserve a slot via `Registry::reserve_running_slot` before VM boot.
 - **Strict Separation of Disk Measurement Metrics** —
   - Quota capacity uses nominal space allocation unless `SHINU_SPACE_RESERVE_MIB` is set. Opt-in reserve accounting uses `max(sampled btrfs::exclusive MiB, reserve MiB)` per space and sampled exclusive bytes for checkpoints. Samples warm before request acceptance and refresh outside state/DB locks in the 30-second sweep; unknown samples conservatively use nominal capacity. Samples may lag by a sweep plus probe time, and busy lifecycle locks defer refresh/enforcement. A new image is measured once before its authoritative admission check. See README's "Exclusive storage accounting and offline compaction" for the interface and trade-off.
   - Usage billing tracking uses `disk_mib_hour` in `usage_events` as a **cumulative time series**.
@@ -315,8 +316,8 @@ CLI Subcommand Surface (`src/bin/shinu.rs:33-177`):
   - `SHINU_MIRROR`: Void package mirror (default `repo-default.voidlinux.org`).
   - `SHINU_ARCH`: Target guest architecture (default `uname -m`).
 - **Concurrency & Lock Order Discipline** —
-  1. Space-scoped paths lock space → optional job/checkpoint → state → database connection. Job-monitor paths lock job → state → database connection. Lease renewal and expiry cleanup use the per-space lock; renewal wins when serialized. Never acquire these locks in reverse order.
-  2. Lock hold scope must be minimal. Do NOT hold state or database locks during btrfs disk operations, subprocess spawning, VM execution, or network calls.
+  1. Space-scoped paths lock space → optional job/checkpoint → per-project admission → state → database connection. Job-monitor paths lock job → state → database connection. Lease renewal and expiry cleanup use the per-space lock; renewal wins when serialized. Never acquire these locks in reverse order.
+  2. Lock hold scope must be minimal. Do NOT hold state or database locks during btrfs disk operations, `btrfs` or `/proc` probes, subprocess spawning, VM execution, or network calls.
 - **Claim-before-Delete Pattern (GC & Mutation Discipline)** —
   When modifying shared state and deleting disk files (e.g. during `gc`, commit deletion, or expired-space cleanup), atomically claim the record under state lock first (re-verify conditions and remove entry from database), release the lock, and then delete files on disk. Expiry cleanup deletes only the mutable Space; checkpoints and templates remain. Template deletion is reference-only and MUST NOT unlink checkpoint files. `rmckpt` and GC MUST treat a template's checkpoint as referenced. Active jobs postpone cleanup, and renewal under the Space lock wins over expiry cleanup.
 - **Automatic Snapshot Degradation Semantics** —
@@ -366,11 +367,11 @@ CLI Subcommand Surface (`src/bin/shinu.rs:33-177`):
 
 1. **Jailer Sandbox Isolation is Non-Negotiable** — `vm::start` MUST execute microVMs through Firecracker's Jailer under an unprivileged UID/GID (default 30000). Direct `firecracker` execution on the host is prohibited.
 2. **Kernel and Rootfs Zero-Copy Hardlinking** — Assets linked into jail chroots (`<root>/jail/firecracker/<uuid>/root/`) MUST use hardlinks (`std::fs::hard_link`). Never fall back to copy operations, which consume 2 GiB per VM instance.
-3. **Atomic Quota Check Inside State Lock** — Space and disk usage checks MUST be executed inside `update_state_with_quota` under the global state lock prior to performing database writes.
+3. **Per-Project Serialized Quota Admission** — Space, disk, and running-VM quota checks MUST serialize under `Registry::project_lock` outside global state/DB locks (with `RunningSlotGuard` reserving start slots before VM startup), and `update_state_with_quota` MUST commit under `lock_state` → `lock_db` without running `btrfs` or `/proc` probes while holding global locks.
 4. **Capacity vs. Cumulative Disk Measurement** — Disk quota capacity MUST use the configured nominal/reserve policy and live-file exclusive-byte samples, never billing time-series totals (`disk_mib_hour`). With reserve accounting enabled, preserve conservative unknown-sample charging and off-lock sweep refresh; it deliberately trades instantaneous admission measurement for bounded request cost. Per-space caps are sampled safety stops, not kernel byte-hard limits; starts/auto-starts freshly measure capped images.
 5. **Project Tenant Isolation Never Leaks Existence** — Lookups filter strictly by token project name and return `NotFound` (404). A space or commit belonging to another project is indistinguishable from a nonexistent entity.
 6. **Tokens are Stored as Hashes & Compared in Constant Time** — Token plaintexts are never persisted; `<root>/tokens.json` stores SHA-256 hashes. Token validation uses `constant_time_eq` to prevent timing side-channel attacks.
-7. **Strict Multi-Tier Lock Order** — Space-scoped paths acquire space → optional job/checkpoint → state → database connection. Job-monitor paths acquire job → state → database connection. Lock hold time MUST be minimal; never wrap long disk CoW, VM execution, or network calls inside locks.
+7. **Strict Multi-Tier Lock Order** — Space-scoped paths acquire space → optional job/checkpoint → per-project admission → state → database connection. Job-monitor paths acquire job → state → database connection. Lock hold time MUST be minimal; never wrap long disk CoW, `btrfs` or `/proc` probes, VM execution, or network calls inside global state/DB locks.
 8. **Atomically Claim Before Disk File Deletion** — State updates and record removals during deletions/GC must be completed inside the state lock before unlinking files from disk to prevent dangling references or race conditions.
 9. **Reflink or Fail** — Space and commit creation must use `cp --reflink=always`. Never fall back to plain file copy on non-CoW filesystems.
 10. **Reflog Preserves Explicit Commits** — Automatic cleanup (`gc`) or checkout reflogs must never auto-delete explicit user commits (`auto: false`).

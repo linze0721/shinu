@@ -1021,10 +1021,23 @@ fn update_state_with_quota<T>(
     adding_mib: u64,
     update: impl FnOnce(&mut State) -> shinu::Result<T>,
 ) -> shinu::Result<T> {
+    let project_lock = registry.project_lock(project);
+    let _project_guard = project_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    check_space_quota_under_project_lock(root, db, registry, project, limits, adding_mib)?;
     let _state_guard = lock_state(registry);
     let connection = lock_db(db);
-    check_space_quota(root, &connection, registry, project, limits, adding_mib)?;
     let mut state = state::load(&connection)?;
+    let current_spaces = u32::try_from(
+        state
+            .spaces
+            .iter()
+            .filter(|space| space.project == project)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    quota::check_space_limit(current_spaces, limits)?;
     let value = update(&mut state)?;
     state::store(&connection, &state)?;
     Ok(value)
@@ -1538,6 +1551,8 @@ fn sweep_expired_lease(
 }
 fn checkpoint_exclusive(root: &Path, id: Uuid) -> shinu::Result<u64> {
     #[cfg(test)]
+    tests::during_checkpoint_exclusive();
+    #[cfg(test)]
     if root.join("test-fork-host").is_file() {
         return std::fs::metadata(shinu::ckpt_image(root, id))
             .map(|metadata| metadata.len())
@@ -1629,21 +1644,41 @@ fn current_disk_mib(
     Ok(spaces.saturating_add(checkpoints))
 }
 
-fn check_space_quota(
+fn check_space_quota_under_project_lock(
     root: &Path,
-    connection: &Connection,
+    db: &Mutex<Connection>,
     registry: &Registry,
     project: &str,
     limits: &Limits,
     adding_mib: u64,
 ) -> shinu::Result<()> {
-    let spaces = state::count_spaces(connection, project)?;
+    let (spaces, state) = {
+        let _state_guard = lock_state(registry);
+        let connection = lock_db(db);
+        let spaces = state::count_spaces(&connection, project)?;
+        let state = state::load(&connection)?;
+        (spaces, state)
+    };
     quota::check_space_limit(spaces, limits)?;
-    let state = state::load(connection)?;
     let disk_mib = current_disk_mib(root, &state, project, registry)?;
     // Capacity quota is an instantaneous allocation check, separate from the
     // usage_events.disk_mib_hour billing time series.
     quota::check_disk_limit(disk_mib, adding_mib, limits)
+}
+
+fn check_space_quota(
+    root: &Path,
+    db: &Mutex<Connection>,
+    registry: &Registry,
+    project: &str,
+    limits: &Limits,
+    adding_mib: u64,
+) -> shinu::Result<()> {
+    let project_lock = registry.project_lock(project);
+    let _project_guard = project_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    check_space_quota_under_project_lock(root, db, registry, project, limits, adding_mib)
 }
 
 fn effective_limits(ctx: &Ctx<'_>, project: &str) -> shinu::Result<Limits> {
@@ -1697,25 +1732,49 @@ fn count_running(root: &Path, state: &State, project: &str) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+fn count_running_for_admission(
+    root: &Path,
+    state: &State,
+    project: &str,
+    registry: &Registry,
+) -> u32 {
+    let reserved = registry.reserved_running_ids(project);
+    let count = state
+        .spaces
+        .iter()
+        .filter(|space| {
+            space.project == project
+                && (reserved.contains(&space.id)
+                    || shinu::vm::is_running(&shinu::vm_dir(root, space.id)))
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 fn space_start_state(
     ctx: &Ctx<'_>,
     project: &str,
     space: &Space,
     limits: &Limits,
-) -> shinu::Result<State> {
+) -> shinu::Result<(State, Option<shinu::registry::RunningSlotGuard>)> {
     let already_running = shinu::vm::is_running(&shinu::vm_dir(ctx.root, space.id));
     if already_running {
         ensure_write_cap(ctx, space)?;
+        let state = snapshot(ctx.db, ctx.registry)?;
+        return Ok((state, None));
     }
-    // Keep the running-slot check under the state lock, but release it before
-    // vm::start waits for platform connectivity and application admission.
-    let _state_guard = lock_state(ctx.registry);
-    let connection = lock_db(ctx.db);
-    let state = state::load(&connection)?;
-    if !already_running {
-        quota::check_running_limit(count_running(ctx.root, &state, project), limits)?;
-    }
-    Ok(state)
+    // Serialize running-VM admission per project outside global state/DB locks,
+    // and reserve a slot before vm::start waits for readiness so concurrent
+    // starts in the same project cannot race past max_running.
+    let project_lock = ctx.registry.project_lock(project);
+    let _project_guard = project_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = snapshot(ctx.db, ctx.registry)?;
+    let running = count_running_for_admission(ctx.root, &state, project, ctx.registry);
+    quota::check_running_limit(running, limits)?;
+    let slot = ctx.registry.reserve_running_slot(project, space.id);
+    Ok((state, Some(slot)))
 }
 
 fn record_sweep_usage(
@@ -2404,21 +2463,17 @@ fn create_space(ctx: &Ctx<'_>, project: &str, spec: SpaceSpec) -> shinu::Result<
             "disk cannot shrink at creation because that could cause data loss".into(),
         ));
     }
-    {
-        let _state_guard = lock_state(ctx.registry);
-        let connection = lock_db(ctx.db);
-        check_space_quota(
-            ctx.root,
-            &connection,
-            ctx.registry,
-            project,
-            &limits,
-            ctx.registry
-                .storage
-                .policy
-                .charge_mib(requested_disk, Some(0)),
-        )?;
-    }
+    check_space_quota(
+        ctx.root,
+        ctx.db,
+        ctx.registry,
+        project,
+        &limits,
+        ctx.registry
+            .storage
+            .policy
+            .charge_mib(requested_disk, Some(0)),
+    )?;
     let id = Uuid::new_v4();
     let space_guard = ctx.registry.space_lock(id);
     let _space_guard = space_guard
@@ -2505,7 +2560,7 @@ fn fork_space(
     let _checkpoint_guard = checkpoint_guard
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (source_checkpoint, image, network, vcpus, mem_mib, disk_mib) = {
+    let (source_checkpoint, image, network, vcpus, mem_mib, declared_disk_mib) = {
         let _state_guard = lock_state(ctx.registry);
         let connection = lock_db(ctx.db);
         let state = state::load(&connection)?;
@@ -2536,23 +2591,31 @@ fn fork_space(
             .mem_mib
             .or_else(|| source_space.and_then(|space| space.mem_mib))
             .unwrap_or(ctx.vm_cfg.mem_mib);
-        let disk_mib = checkpoint
+        let declared_disk_mib = checkpoint
             .disk_mib
-            .or_else(|| source_space.and_then(|space| space.disk_mib))
-            .unwrap_or_else(|| image_size_mib(&shinu::ckpt_image(ctx.root, checkpoint.id)));
-        check_space_quota(
-            ctx.root,
-            &connection,
-            ctx.registry,
-            project,
-            &limits,
-            ctx.registry.storage.policy.charge_mib(disk_mib, Some(0)),
-        )?;
-        check_vm_sizing(ctx, &limits, Some(vcpus), Some(mem_mib))?;
+            .or_else(|| source_space.and_then(|space| space.disk_mib));
         let image = source_space.map_or(Image::Void, |space| space.image);
         let network = source_space.and_then(|space| space.network.clone());
-        (checkpoint, image, network, vcpus, mem_mib, disk_mib)
+        (
+            checkpoint,
+            image,
+            network,
+            vcpus,
+            mem_mib,
+            declared_disk_mib,
+        )
     };
+    let disk_mib = declared_disk_mib
+        .unwrap_or_else(|| image_size_mib(&shinu::ckpt_image(ctx.root, source_checkpoint.id)));
+    check_space_quota(
+        ctx.root,
+        ctx.db,
+        ctx.registry,
+        project,
+        &limits,
+        ctx.registry.storage.policy.charge_mib(disk_mib, Some(0)),
+    )?;
+    check_vm_sizing(ctx, &limits, Some(vcpus), Some(mem_mib))?;
     let source = source_checkpoint.id;
     let readiness = readiness.or_else(|| source_checkpoint.readiness.clone());
     let image_path = shinu::space_image(ctx.root, id);
@@ -2884,42 +2947,45 @@ fn commit_space(
             } else {
                 0
             };
-        let checkpoint = update_state(ctx.db, ctx.registry, |state| {
+        let checkpoint = {
+            let project_lock = ctx.registry.project_lock(project);
+            let _project_guard = project_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(limits) = snapshot_limits.as_ref() {
-                quota::check_disk_limit(
-                    current_disk_mib(ctx.root, state, project, ctx.registry)?
-                        .saturating_add(new_checkpoint_mib),
-                    0,
-                    limits,
-                )?;
+                let state = snapshot(ctx.db, ctx.registry)?;
+                let used_mib = current_disk_mib(ctx.root, &state, project, ctx.registry)?;
+                quota::check_disk_limit(used_mib.saturating_add(new_checkpoint_mib), 0, limits)?;
             }
-            if let Some(base) = diff_base.as_ref() {
-                let still_present = state.ckpts.iter().any(|checkpoint| {
-                    checkpoint.id == base.id
-                        && checkpoint.space == space_id
-                        && checkpoint.project == project
-                });
-                if !still_present {
-                    return Err(shinu::Error::Invalid(format!(
-                        "diff checkpoint base {} was deleted before commit completed",
-                        base.id
-                    )));
+            update_state(ctx.db, ctx.registry, |state| {
+                if let Some(base) = diff_base.as_ref() {
+                    let still_present = state.ckpts.iter().any(|checkpoint| {
+                        checkpoint.id == base.id
+                            && checkpoint.space == space_id
+                            && checkpoint.project == project
+                    });
+                    if !still_present {
+                        return Err(shinu::Error::Invalid(format!(
+                            "diff checkpoint base {} was deleted before commit completed",
+                            base.id
+                        )));
+                    }
                 }
-            }
-            append_checkpoint(
-                state,
-                space_id,
-                project,
-                id,
-                note,
-                CkptFlags {
-                    auto: false,
-                    full: has_snapshot,
-                    base: diff_base.as_ref().map(|checkpoint| checkpoint.id),
-                    update_head: true,
-                },
-            )
-        })?;
+                append_checkpoint(
+                    state,
+                    space_id,
+                    project,
+                    id,
+                    note,
+                    CkptFlags {
+                        auto: false,
+                        full: has_snapshot,
+                        base: diff_base.as_ref().map(|checkpoint| checkpoint.id),
+                        update_head: true,
+                    },
+                )
+            })?
+        };
         if has_snapshot {
             // Publication has succeeded: this is now the only known dirty epoch.
             // Failure to write the marker is safe: the next capture becomes Full.
@@ -3425,7 +3491,7 @@ fn start_space(ctx: &Ctx<'_>, project: &str, name: String) -> shinu::Result<Valu
     ensure_lease_active(&space, Utc::now())?;
     let limits = effective_limits(ctx, project)?;
     check_vm_sizing(ctx, &limits, space.vcpus, space.mem_mib)?;
-    let state = space_start_state(ctx, project, &space, &limits)?;
+    let (state, _running_slot) = space_start_state(ctx, project, &space, &limits)?;
     let restore_checkpoint = space
         .head
         .and_then(|head| state.ckpts.iter().find(|checkpoint| checkpoint.id == head));
@@ -3519,15 +3585,13 @@ fn resize_space(
     // sizes. Only the second check is authoritative: two concurrent grows can
     // both clear this one against the same stale state.
     let (new_vcpus, new_mem_mib, new_disk_mib, image_path, actual_disk, target_disk, grew) = {
-        let _state_guard = lock_state(ctx.registry);
-        let connection = lock_db(ctx.db);
-        let state = state::load(&connection)?;
-        let index = state
+        let state = snapshot(ctx.db, ctx.registry)?;
+        let current = state
             .spaces
             .iter()
-            .position(|space| space.id == existing.id && space.project == project)
+            .find(|space| space.id == existing.id && space.project == project)
+            .cloned()
             .ok_or_else(|| shinu::Error::NotFound(name.clone()))?;
-        let current = state.spaces[index].clone();
         let new_vcpus = vcpus.unwrap_or(current.vcpus);
         let new_mem_mib = mem_mib.unwrap_or(current.mem_mib);
         ensure_positive_size("vcpus", new_vcpus.map(u64::from))?;
@@ -3569,6 +3633,11 @@ fn resize_space(
         };
         let grew = target_disk > current_disk;
         if grew {
+            let project_lock = ctx.registry.project_lock(project);
+            let _project_guard = project_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = snapshot(ctx.db, ctx.registry)?;
             let exclusive = ctx.registry.storage.exclusive(current.id).map(bytes_to_mib);
             let current_charge = ctx
                 .registry
@@ -3602,19 +3671,27 @@ fn resize_space(
     // that duration by committing one here.
     #[cfg(test)]
     tests::during_resize_grow();
-    let (updated, exceeded) = update_state(ctx.db, ctx.registry, |state| {
-        let space = state
-            .spaces
-            .iter_mut()
-            .find(|space| space.id == existing.id && space.project == project)
-            .ok_or_else(|| shinu::Error::NotFound(name.clone()))?;
-        space.vcpus = new_vcpus;
-        space.mem_mib = new_mem_mib;
-        space.disk_mib = new_disk_mib;
-        if let Some(spec) = &readiness {
-            space.readiness = Some(spec.clone());
-        }
-        let updated = space.clone();
+    let updated = {
+        let project_lock = grew.then(|| ctx.registry.project_lock(project));
+        let _project_guard = project_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        let (updated, post_state) = update_state(ctx.db, ctx.registry, |state| {
+            let space = state
+                .spaces
+                .iter_mut()
+                .find(|space| space.id == existing.id && space.project == project)
+                .ok_or_else(|| shinu::Error::NotFound(name.clone()))?;
+            space.vcpus = new_vcpus;
+            space.mem_mib = new_mem_mib;
+            space.disk_mib = new_disk_mib;
+            if let Some(spec) = &readiness {
+                space.readiness = Some(spec.clone());
+            }
+            let updated = space.clone();
+            let post_state = grew.then(|| state.clone());
+            Ok((updated, post_state))
+        })?;
         // Only a grow reserves anything, matching the pre-check: a request that
         // just changes vcpus must not start failing because the project is
         // already over its ceiling for unrelated reasons.
@@ -3623,18 +3700,12 @@ fn resize_space(
         // whether or not the check passes. Record them either way and report the
         // overrun afterwards: dropping the write would leave the larger file
         // uncounted and let the next request overshoot from a stale total.
-        let exceeded = if grew {
-            quota::check_disk_limit(
-                current_disk_mib(ctx.root, state, project, ctx.registry)?,
-                0,
-                &limits,
-            )
-        } else {
-            Ok(())
-        };
-        Ok((updated, exceeded))
-    })?;
-    exceeded?;
+        if let Some(post_state) = post_state {
+            let used_mib = current_disk_mib(ctx.root, &post_state, project, ctx.registry)?;
+            quota::check_disk_limit(used_mib, 0, &limits)?;
+        }
+        updated
+    };
     Ok(serde_json::to_value(updated)?)
 }
 
@@ -3801,10 +3872,13 @@ fn checkpoint_json(checkpoint: &Ckpt) -> shinu::Result<Value> {
 
 fn limits_value(ctx: &Ctx<'_>, project: &str) -> shinu::Result<Value> {
     let limits = effective_limits(ctx, project)?;
-    let _state_guard = lock_state(ctx.registry);
-    let connection = lock_db(ctx.db);
-    let state = state::load(&connection)?;
-    let used_spaces = state::count_spaces(&connection, project)?;
+    let (state, used_spaces) = {
+        let _state_guard = lock_state(ctx.registry);
+        let connection = lock_db(ctx.db);
+        let state = state::load(&connection)?;
+        let used_spaces = state::count_spaces(&connection, project)?;
+        (state, used_spaces)
+    };
     let used_disk = current_disk_mib(ctx.root, &state, project, ctx.registry)?;
     let used_running = count_running(ctx.root, &state, project);
     Ok(json!({
@@ -5364,7 +5438,7 @@ fn prepare_ssh_entry(ctx: &Ctx<'_>, project: &str, entry: &Space) -> shinu::Resu
     ensure_lease_active(entry, Utc::now())?;
     let limits = effective_limits(ctx, project)?;
     check_vm_sizing(ctx, &limits, entry.vcpus, entry.mem_mib)?;
-    let state = space_start_state(ctx, project, entry, &limits)?;
+    let (state, _running_slot) = space_start_state(ctx, project, entry, &limits)?;
     let restore_checkpoint = entry
         .head
         .and_then(|head| state.ckpts.iter().find(|checkpoint| checkpoint.id == head));
@@ -10939,6 +11013,24 @@ esac
         /// Tests use it to commit a removal without timing sleeps.
         static DURING_SWEEP_PROBE: std::cell::RefCell<Option<Arc<dyn Fn()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Runs inside `checkpoint_exclusive` so concurrency tests can pause
+        /// a project's `btrfs` probe without mutating process-global `PATH`.
+        static DURING_CHECKPOINT_EXCLUSIVE: std::cell::RefCell<Option<Arc<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn during_checkpoint_exclusive() {
+        let hook = DURING_CHECKPOINT_EXCLUSIVE.with(|slot| slot.borrow().clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn with_checkpoint_exclusive_hook<T>(hook: Arc<dyn Fn()>, body: impl FnOnce() -> T) -> T {
+        DURING_CHECKPOINT_EXCLUSIVE.with(|slot| *slot.borrow_mut() = Some(hook));
+        let value = body();
+        DURING_CHECKPOINT_EXCLUSIVE.with(|slot| *slot.borrow_mut() = None);
+        value
     }
 
     pub(super) fn during_sweep_probe() {
@@ -12959,5 +13051,533 @@ esac
         let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slow_btrfs_probe_in_one_project_does_not_block_other_projects() {
+        let root = test_root("cross-tenant-nonblocking-probe");
+        let ckpt_id = Uuid::new_v4();
+        store_state(
+            &root,
+            &State {
+                spaces: Vec::new(),
+                ckpts: vec![Ckpt {
+                    id: ckpt_id,
+                    space: Uuid::new_v4(),
+                    project: "project-a".into(),
+                    parent: None,
+                    auto: false,
+                    full: false,
+                    base: None,
+                    note: "project-a-ckpt".into(),
+                    created_at: Utc::now(),
+                    snapshot_version: None,
+                    readiness: None,
+                    vcpus: None,
+                    mem_mib: None,
+                    disk_mib: None,
+                }],
+                templates: Vec::new(),
+            },
+        );
+        let db = Arc::new(test_db(&root));
+        let registry = Arc::new(registry());
+        let (vm_cfg, net_cfg) = test_configs();
+        state::create_user(
+            &super::lock_db(&db),
+            "tenant-b@example.com",
+            super::DUMMY_PASSWORD_HASH,
+        )
+        .expect("seed user for auth lookup");
+
+        // Exercise both `limits_value` and `update_state_with_quota` parked
+        // inside `checkpoint_exclusive` for project-a while project-b runs
+        // snapshot, auth lookup, and a quota-checked space mutation.
+        for mode in ["limits_value", "update_state_with_quota"] {
+            let entered_probe = Arc::new(std::sync::Barrier::new(2));
+            let release_probe = Arc::new(std::sync::Barrier::new(2));
+            let worker_root = root.clone();
+            let worker_db = Arc::clone(&db);
+            let worker_registry = Arc::clone(&registry);
+            let worker_entered = Arc::clone(&entered_probe);
+            let worker_release = Arc::clone(&release_probe);
+            let worker_net_cfg = net_cfg.clone();
+
+            let worker = std::thread::spawn(move || {
+                let hook = Arc::new(move || {
+                    worker_entered.wait();
+                    worker_release.wait();
+                }) as Arc<dyn Fn()>;
+                with_checkpoint_exclusive_hook(hook, || match mode {
+                    "limits_value" => {
+                        let ctx = daemon_ctx(
+                            &worker_root,
+                            &worker_db,
+                            &vm_cfg,
+                            &worker_net_cfg,
+                            &worker_registry,
+                        );
+                        super::limits_value(&ctx, "project-a")
+                            .expect("project-a limits_value succeeds");
+                    }
+                    "update_state_with_quota" => {
+                        let limits = Limits {
+                            max_spaces: 5,
+                            max_disk_mib: 1024,
+                            max_vcpus: 4,
+                            max_mem_mib: 4096,
+                            max_running: 2,
+                            api_per_min: 120,
+                        };
+                        super::update_state_with_quota(
+                            &worker_root,
+                            &worker_db,
+                            &worker_registry,
+                            "project-a",
+                            &limits,
+                            10,
+                            |_| Ok(()),
+                        )
+                        .expect("project-a update_state_with_quota succeeds");
+                    }
+                    _ => unreachable!(),
+                });
+            });
+
+            // Wait until project-a is actively inside `checkpoint_exclusive`.
+            entered_probe.wait();
+
+            // Project B operations must complete without waiting for project-a.
+            let snap = super::snapshot(&db, &registry).expect("project-b snapshot");
+            assert_eq!(snap.ckpts.len(), 1);
+            let user = state::find_user_by_email(&super::lock_db(&db), "tenant-b@example.com")
+                .expect("project-b auth lookup");
+            assert!(user.is_some());
+            let b_limits = Limits {
+                max_spaces: 5,
+                max_disk_mib: 1024,
+                max_vcpus: 4,
+                max_mem_mib: 4096,
+                max_running: 2,
+                api_per_min: 120,
+            };
+            let space_name = format!("b-space-{mode}");
+            super::update_state_with_quota(
+                &root,
+                &db,
+                &registry,
+                "project-b",
+                &b_limits,
+                10,
+                |state| {
+                    state.spaces.push(Space {
+                        id: Uuid::new_v4(),
+                        name: space_name.clone(),
+                        project: "project-b".into(),
+                        image: Image::Void,
+                        parent: None,
+                        head: None,
+                        vcpus: None,
+                        mem_mib: None,
+                        disk_mib: Some(10),
+                        network: None,
+                        expires_at: None,
+                        created_at: Utc::now(),
+                        write_cap_mib: 0,
+                        stopped_reason: None,
+                        readiness: None,
+                    });
+                    Ok(())
+                },
+            )
+            .expect("project-b space mutation succeeds while project-a probes btrfs");
+
+            release_probe.wait();
+            worker.join().expect("project-a worker finishes");
+        }
+
+        let final_state = super::snapshot(&db, &registry).expect("final snapshot");
+        assert_eq!(
+            final_state
+                .spaces
+                .iter()
+                .filter(|space| space.project == "project-b")
+                .count(),
+            2
+        );
+        std::fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
+    fn concurrent_space_quota_mutations_enforce_max_spaces_and_max_disk_mib() {
+        // Subtest 1: parallel creates/forks competing on max_spaces = 2.
+        {
+            let root = test_root("concurrent-max-spaces");
+            store_state(
+                &root,
+                &State {
+                    spaces: Vec::new(),
+                    ckpts: Vec::new(),
+                    templates: Vec::new(),
+                },
+            );
+            let db = Arc::new(test_db(&root));
+            let registry = Arc::new(registry());
+            let limits = Limits {
+                max_spaces: 2,
+                max_disk_mib: 10_240,
+                max_vcpus: 16,
+                max_mem_mib: 32_768,
+                max_running: 2,
+                api_per_min: 120,
+            };
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for i in 0..4 {
+                let root = root.clone();
+                let db = Arc::clone(&db);
+                let registry = Arc::clone(&registry);
+                let start = Arc::clone(&start);
+                handles.push(std::thread::spawn(move || {
+                    start.wait();
+                    super::update_state_with_quota(
+                        &root,
+                        &db,
+                        &registry,
+                        "project-a",
+                        &limits,
+                        10,
+                        |state| {
+                            state.spaces.push(Space {
+                                id: Uuid::new_v4(),
+                                name: format!("space-{i}"),
+                                project: "project-a".into(),
+                                image: Image::Void,
+                                parent: None,
+                                head: None,
+                                vcpus: None,
+                                mem_mib: None,
+                                disk_mib: Some(10),
+                                network: None,
+                                expires_at: None,
+                                created_at: Utc::now(),
+                                write_cap_mib: 0,
+                                stopped_reason: None,
+                                readiness: None,
+                            });
+                            Ok(())
+                        },
+                    )
+                }));
+            }
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join thread"))
+                .collect();
+            let ok_count = results.iter().filter(|result| result.is_ok()).count();
+            let quota_count = results
+                .iter()
+                .filter(|result| {
+                    matches!(result, Err(shinu::Error::Quota(msg)) if msg.contains("space limit"))
+                })
+                .count();
+            assert_eq!(ok_count, 2, "expected 2 admitted spaces, got {results:?}");
+            assert_eq!(quota_count, 2, "expected 2 space quota rejections");
+            let state = super::snapshot(&db, &registry).expect("snapshot");
+            assert_eq!(state.spaces.len(), 2);
+            std::fs::remove_dir_all(root).expect("remove test root");
+        }
+
+        // Subtest 2: parallel creates/forks competing on max_disk_mib = 50.
+        {
+            let root = test_root("concurrent-max-disk");
+            store_state(
+                &root,
+                &State {
+                    spaces: Vec::new(),
+                    ckpts: Vec::new(),
+                    templates: Vec::new(),
+                },
+            );
+            let db = Arc::new(test_db(&root));
+            let registry = Arc::new(registry());
+            let limits = Limits {
+                max_spaces: 10,
+                max_disk_mib: 50,
+                max_vcpus: 16,
+                max_mem_mib: 32_768,
+                max_running: 2,
+                api_per_min: 120,
+            };
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for i in 0..4 {
+                let root = root.clone();
+                let db = Arc::clone(&db);
+                let registry = Arc::clone(&registry);
+                let start = Arc::clone(&start);
+                handles.push(std::thread::spawn(move || {
+                    start.wait();
+                    super::update_state_with_quota(
+                        &root,
+                        &db,
+                        &registry,
+                        "project-a",
+                        &limits,
+                        20,
+                        |state| {
+                            state.spaces.push(Space {
+                                id: Uuid::new_v4(),
+                                name: format!("disk-space-{i}"),
+                                project: "project-a".into(),
+                                image: Image::Void,
+                                parent: None,
+                                head: None,
+                                vcpus: None,
+                                mem_mib: None,
+                                disk_mib: Some(20),
+                                network: None,
+                                expires_at: None,
+                                created_at: Utc::now(),
+                                write_cap_mib: 0,
+                                stopped_reason: None,
+                                readiness: None,
+                            });
+                            Ok(())
+                        },
+                    )
+                }));
+            }
+            let results: Vec<_> = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("join thread"))
+                .collect();
+            let ok_count = results.iter().filter(|result| result.is_ok()).count();
+            let quota_count = results
+                .iter()
+                .filter(|result| {
+                    matches!(result, Err(shinu::Error::Quota(msg)) if msg.contains("disk limit"))
+                })
+                .count();
+            assert_eq!(ok_count, 2, "expected 2 admitted spaces, got {results:?}");
+            assert_eq!(quota_count, 2, "expected 2 disk quota rejections");
+            let state = super::snapshot(&db, &registry).expect("snapshot");
+            assert_eq!(state.spaces.len(), 2);
+            std::fs::remove_dir_all(root).expect("remove test root");
+        }
+    }
+
+    #[test]
+    fn concurrent_space_starts_enforce_max_running_via_slot_reservation() {
+        let root = test_root("concurrent-max-running");
+        let spaces: Vec<Space> = (0..3)
+            .map(|i| Space {
+                id: Uuid::new_v4(),
+                name: format!("vm-{i}"),
+                project: "project-a".into(),
+                image: Image::Void,
+                parent: None,
+                head: None,
+                vcpus: None,
+                mem_mib: None,
+                disk_mib: Some(10),
+                network: None,
+                expires_at: None,
+                created_at: Utc::now(),
+                write_cap_mib: 0,
+                stopped_reason: None,
+                readiness: None,
+            })
+            .collect();
+        store_state(
+            &root,
+            &State {
+                spaces: spaces.clone(),
+                ckpts: Vec::new(),
+                templates: Vec::new(),
+            },
+        );
+        let db = Arc::new(test_db(&root));
+        let registry = Arc::new(registry());
+        let (vm_cfg, net_cfg) = test_configs();
+        let limits = Limits {
+            max_spaces: 5,
+            max_disk_mib: 10_240,
+            max_vcpus: 16,
+            max_mem_mib: 32_768,
+            max_running: 1,
+            api_per_min: 120,
+        };
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let checked = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for space in spaces.clone() {
+            let root = root.clone();
+            let db = Arc::clone(&db);
+            let registry = Arc::clone(&registry);
+            let start = Arc::clone(&start);
+            let checked = Arc::clone(&checked);
+            let thread_net_cfg = net_cfg.clone();
+            handles.push(std::thread::spawn(move || {
+                let ctx = daemon_ctx(&root, &db, &vm_cfg, &thread_net_cfg, &registry);
+                start.wait();
+                let result = super::space_start_state(&ctx, "project-a", &space, &limits);
+                // Keep the returned RunningSlotGuard alive until all 3 threads
+                // have completed their admission check.
+                checked.wait();
+                result.map(|(_, guard)| guard.is_some())
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("join start thread"))
+            .collect();
+        let admitted = results
+            .iter()
+            .filter(|result| matches!(result, Ok(true)))
+            .count();
+        let rejected = results
+            .iter()
+            .filter(|result| {
+                matches!(result, Err(shinu::Error::Quota(msg)) if msg.contains("running VM limit"))
+            })
+            .count();
+        assert_eq!(
+            admitted, 1,
+            "expected exactly 1 admitted start, got {results:?}"
+        );
+        assert_eq!(rejected, 2, "expected 2 running-limit rejections");
+
+        // After all RunningSlotGuards drop, the slot is free again.
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+        let (_, guard) = super::space_start_state(&ctx, "project-a", &spaces[0], &limits)
+            .expect("slot is released after guard drops");
+        assert!(guard.is_some());
+        drop(guard);
+        std::fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
+    #[ignore = "manual benchmark: mutates PATH; run with --ignored --nocapture --test-threads=1"]
+    fn benchmark_cross_tenant_latency_under_limits_polling() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = test_root("bench-cross-tenant-limits");
+        let fake_bin = root.join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_btrfs = fake_bin.join("btrfs");
+        std::fs::write(
+            &fake_btrfs,
+            "#!/bin/sh\nsleep 0.02\nprintf 'Total Exclusive Set_shared Filename\\n1048576 1048576 0 %s\\n' \"$5\"\n",
+        )
+        .expect("write fake btrfs");
+        std::fs::set_permissions(&fake_btrfs, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake btrfs");
+
+        let ckpts_dir = root.join("ckpts");
+        std::fs::create_dir_all(&ckpts_dir).expect("create ckpts dir");
+        let mut ckpts = Vec::new();
+        for i in 0..3 {
+            let ckpt_id = Uuid::new_v4();
+            for path in [
+                shinu::ckpt_image(&root, ckpt_id),
+                shinu::ckpt_mem(&root, ckpt_id),
+                shinu::ckpt_state(&root, ckpt_id),
+            ] {
+                std::fs::write(&path, b"x").expect("write checkpoint file");
+            }
+            ckpts.push(Ckpt {
+                id: ckpt_id,
+                space: Uuid::new_v4(),
+                project: "project-a".into(),
+                parent: None,
+                auto: false,
+                full: true,
+                base: None,
+                note: format!("ckpt-{i}"),
+                created_at: Utc::now(),
+                snapshot_version: None,
+                readiness: None,
+                vcpus: None,
+                mem_mib: None,
+                disk_mib: None,
+            });
+        }
+        store_state(
+            &root,
+            &State {
+                spaces: Vec::new(),
+                ckpts,
+                templates: Vec::new(),
+            },
+        );
+
+        let original_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut patched_path = std::ffi::OsString::from(fake_bin.as_os_str());
+        patched_path.push(":");
+        patched_path.push(&original_path);
+        // SAFETY: benchmark runs with --test-threads=1.
+        unsafe { std::env::set_var("PATH", &patched_path) };
+
+        let db = Arc::new(test_db(&root));
+        let registry = Arc::new(registry());
+        let (vm_cfg, net_cfg) = test_configs();
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller_started = Arc::new(std::sync::Barrier::new(2));
+
+        let poller_root = root.clone();
+        let poller_db = Arc::clone(&db);
+        let poller_registry = Arc::clone(&registry);
+        let poller_stop = Arc::clone(&stop);
+        let poller_barrier = Arc::clone(&poller_started);
+        let poller = std::thread::spawn(move || {
+            let ctx = daemon_ctx(
+                &poller_root,
+                &poller_db,
+                &vm_cfg,
+                &net_cfg,
+                &poller_registry,
+            );
+            poller_barrier.wait();
+            let mut polls = 0u32;
+            while !poller_stop.load(Ordering::Acquire) {
+                let value = super::limits_value(&ctx, "project-a").expect("limits_value");
+                assert_eq!(value["used"]["disk_mib"], 9);
+                polls += 1;
+            }
+            polls
+        });
+
+        poller_started.wait();
+        std::thread::sleep(Duration::from_millis(30));
+
+        let mut samples = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let started = std::time::Instant::now();
+            let _state = super::snapshot(&db, &registry).expect("project-b snapshot");
+            let _limits = state::project_limits(&super::lock_db(&db), "project-b")
+                .expect("project-b limits lookup");
+            samples.push(started.elapsed());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        stop.store(true, Ordering::Release);
+        let polls = poller.join().expect("join poller");
+
+        // SAFETY: restore PATH before cleanup.
+        unsafe { std::env::set_var("PATH", &original_path) };
+        std::fs::remove_dir_all(&root).expect("remove bench root");
+
+        samples.sort_unstable();
+        let to_ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let p50_ms = to_ms(samples[samples.len() / 2]);
+        let p95_ms = to_ms(samples[(samples.len() * 95) / 100]);
+        let p99_ms = to_ms(samples[(samples.len() * 99) / 100]);
+        let max_ms = to_ms(*samples.last().unwrap());
+        println!(
+            "BENCH_RESULT polls={polls} samples={} p50_ms={p50_ms:.2} p95_ms={p95_ms:.2} p99_ms={p99_ms:.2} max_ms={max_ms:.2}",
+            samples.len()
+        );
     }
 }

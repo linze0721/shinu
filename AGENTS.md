@@ -123,11 +123,14 @@ Runtime layout (`crates/shinu-core/src/lib.rs:359-374` `init_layout`):
 ## Development Commands
 
 ```sh
-cargo build                          # debug build
-cargo build --release                # release build expected by packaging/install.sh
-cargo test --workspace               # run full cargo workspace test suite (321 tests across 20 suites)
-cargo clippy --all-targets           # check for lint issues against workspace posture
-cargo fmt --check                    # check formatting
+git config core.hooksPath .githooks                            # enable repo-tracked pre-commit and pre-push hooks
+scripts/check.sh                                               # run full CI-matching local checks (shell syntax, fmt, strict clippy, workspace tests)
+scripts/check.sh --fast                                        # fast pre-commit checks (shell syntax, fmt, strict clippy; skips tests)
+cargo build                                                    # debug build
+cargo build --release                                          # release build expected by packaging/install.sh
+cargo fmt --all --check                                        # check formatting across the entire workspace
+RUSTFLAGS="-D warnings" cargo clippy --all-targets --workspace # strict workspace lint check matching CI
+RUSTFLAGS="-D warnings" cargo test --workspace                 # run full cargo workspace test suite (321 tests across 20 suites)
 ```
 
 ### Compiler Lints Baseline

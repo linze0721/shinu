@@ -482,6 +482,52 @@ curl -s -X DELETE "$API/v1/templates/baseline" \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+### Python SDK Quickstart (`sdks/python`)
+
+Install the native Python SDK (`httpx` only, sync & async, supports both `http://` and `https://`):
+
+```sh
+pip install ./sdks/python
+```
+
+Reads `SHINU_ENDPOINT` (default `http://127.0.0.1:7878`) and `SHINU_TOKEN` by default:
+
+```python
+from shinu import ExecStdoutEvent, ShinuClient
+
+with ShinuClient() as client:
+    client.create_space("demo-space", image="ubuntu", ttl_seconds=1800)
+    client.push("demo-space", "/tmp/hello.sh", b"#!/bin/sh\necho hello agent\n")
+    for event in client.exec_stream("demo-space", ["sh", "/tmp/hello.sh"]):
+        if isinstance(event, ExecStdoutEvent):
+            print(event.data, end="")
+    ckpt = client.commit("demo-space", note="snapshot 1", hot=True)
+    client.create_template("baseline", ckpt.id)
+```
+
+For asynchronous workflows, use `async with AsyncShinuClient() as client:` with `await` and `async for`.
+
+### TypeScript SDK Quickstart (`sdks/typescript`)
+
+Install the zero-dependency TypeScript SDK (Node.js 18+, dual ESM/CJS with `.d.ts`, supports both `http://` and `https://`):
+
+```sh
+npm install ./sdks/typescript
+```
+
+```ts
+import { ShinuClient } from "@shinu/sdk";
+
+const client = new ShinuClient(); // reads SHINU_ENDPOINT and SHINU_TOKEN
+await client.createSpace("demo-space", { image: "ubuntu", ttl_seconds: 1800 });
+await client.push("demo-space", "/tmp/hello.sh", new TextEncoder().encode("#!/bin/sh\necho hello agent\n"));
+for await (const event of client.execStream("demo-space", ["sh", "/tmp/hello.sh"])) {
+  if (event.type === "stdout") process.stdout.write(event.data);
+}
+const ckpt = await client.commit("demo-space", { note: "snapshot 1", hot: true });
+await client.createTemplate("baseline", ckpt.id);
+```
+
 ---
 
 ## Git-like Workspace Semantics

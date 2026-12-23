@@ -64,3 +64,44 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --target x86_64-unknown-linux-musl -p shinu-vm --bin shinu-snapshot-agent
       - run: target/x86_64-unknown-linux-musl/release/shinu-snapshot-agent --capabilities
+
+  python-sdk:
+    name: python-sdk
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: mypy src tests
+      # Hermetic: runs against a local mock HTTP server; no KVM, root, or btrfs required.
+      - run: pytest -v
+      - run: python -m build --wheel
+
+  typescript-sdk:
+    name: typescript-sdk
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      # Hermetic: runs against a local mock HTTP server; no KVM, root, or btrfs required.
+      - run: npm test
+      - run: node -e "const cjs = require('./dist/cjs/index.js'); if (typeof cjs.ShinuClient !== 'function') process.exit(1);"
+      - run: node --input-type=module -e "import { ShinuClient } from './dist/esm/index.js'; if (typeof ShinuClient !== 'function') process.exit(1);"
+

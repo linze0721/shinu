@@ -1,2 +1,14 @@
 target/
 .slim/deepwork/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+sdks/python/.venv/
+sdks/python/build/
+sdks/python/dist/
+sdks/python/src/*.egg-info/
+sdks/typescript/node_modules/
+sdks/typescript/dist/
+

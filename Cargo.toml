@@ -57,6 +57,7 @@ too_many_lines = { level = "allow", priority = 0 } # 17 hits
 single_match_else = { level = "allow", priority = 0 } # 17 hits
 match_same_arms = { level = "allow", priority = 0 } # 16 hits
 manual_let_else = { level = "allow", priority = 0 } # 16 hits
+assert_is_empty = { level = "allow", priority = 0 } # 15 hits
 redundant_pub_crate = { level = "allow", priority = 0 } # 14 hits
 too_long_first_doc_paragraph = { level = "allow", priority = 0 } # 13 hits
 format_push_string = { level = "allow", priority = 0 } # 12 hits

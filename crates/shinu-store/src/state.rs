@@ -1601,7 +1601,7 @@ mod db_tests {
                 .readiness,
             Some(policy)
         );
-        assert!(load(&reopened).unwrap().spaces.is_empty());
+        assert_eq!(load(&reopened).unwrap().spaces, Vec::<Space>::new());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2179,7 +2179,7 @@ mod db_tests {
             .expect("expired space should be claimed");
         assert_eq!(removed.id, space.id);
         let remaining = load(&conn).unwrap();
-        assert!(remaining.spaces.is_empty());
+        assert_eq!(remaining.spaces, Vec::<Space>::new());
         assert_eq!(remaining.ckpts, vec![checkpoint]);
         assert_eq!(remaining.templates.len(), 1);
     }
@@ -2258,7 +2258,10 @@ mod db_tests {
         let mut replacement = state;
         replacement.templates.clear();
         store(&conn, &replacement).expect("replace templates");
-        assert!(load(&conn).expect("load replacement").templates.is_empty());
+        assert_eq!(
+            load(&conn).expect("load replacement").templates,
+            Vec::<Template>::new()
+        );
     }
 
     #[test]
@@ -2300,7 +2303,10 @@ mod db_tests {
                 .is_none()
         );
         assert_eq!(list_jobs(&conn, "alpha").expect("list jobs"), vec![job]);
-        assert!(list_jobs(&conn, "other").expect("foreign list").is_empty());
+        assert_eq!(
+            list_jobs(&conn, "other").expect("foreign list"),
+            Vec::<Job>::new()
+        );
     }
 
     #[test]
@@ -2319,10 +2325,9 @@ mod db_tests {
         assert_eq!(active.len(), 3);
         assert!(active.iter().all(|job| job.state.is_active()));
         assert_eq!(active_jobs_by_project(&conn, "alpha").unwrap().len(), 3);
-        assert!(
-            active_jobs_by_space(&conn, space, "other")
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            active_jobs_by_space(&conn, space, "other").unwrap(),
+            Vec::<Job>::new()
         );
 
         let transition = sample_job("alpha", space, Uuid::new_v4(), JobState::Starting);
@@ -2580,7 +2585,7 @@ mod db_tests {
         assert_eq!(state.ckpts.len(), 1);
         assert_eq!(state.ckpts[0].project, "default");
         assert_eq!(state.ckpts[0].snapshot_version, None);
-        assert!(state.templates.is_empty());
+        assert_eq!(state.templates, Vec::<Template>::new());
         assert!(
             find_space(&conn, "05d48e52-e935-4009-ba1d-ece1aa240034", "default")
                 .unwrap()

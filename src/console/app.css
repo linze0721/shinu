@@ -234,6 +234,18 @@ code {
   color: #ffffff;
 }
 
+.btn.danger {
+  background: var(--red-tint);
+  border-color: var(--red-edge);
+  color: var(--red);
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: var(--red-edge);
+  border-color: var(--red);
+  color: var(--red);
+}
+
 .btn.small {
   font-size: 13px;
   padding: 3px 12px;
@@ -860,10 +872,33 @@ tr.commit-row td {
 
 .token-row td {
   vertical-align: middle;
+  transition: background-color 180ms var(--ease-soft);
+}
+
+tr.token-row.confirming td {
+  background: var(--canvas);
 }
 
 .token-prefix {
   color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+.token-created {
+  white-space: nowrap;
+}
+
+.data-table th.token-actions-col,
+.data-table td.token-actions {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.token-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 /* ---------- CLI guidance: copyable commands on sunken chips ---------- */
@@ -1104,6 +1139,7 @@ tr.commit-row td {
   .navbar button.nav-item,
   .rowlink,
   tr.space-row td,
+  .token-row td,
   .page-auth input,
   .meter .fill {
     transition: none;

@@ -250,6 +250,27 @@ const SCHEMA: &str = r#"
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS device_codes (
+        device_code_hash TEXT PRIMARY KEY,
+        user_code TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        user_id TEXT,
+        project TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        last_polled_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS cli_tokens (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        project TEXT NOT NULL,
+        access_token_hash TEXT NOT NULL UNIQUE,
+        refresh_token_hash TEXT NOT NULL UNIQUE,
+        access_expires_at TEXT NOT NULL,
+        refresh_expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        revoked_at TEXT
+    );
     CREATE INDEX IF NOT EXISTS spaces_project_name ON spaces(project, name);
     CREATE INDEX IF NOT EXISTS ckpts_project ON ckpts(project);
     CREATE INDEX IF NOT EXISTS ckpts_space ON ckpts(space);
@@ -260,6 +281,10 @@ const SCHEMA: &str = r#"
     CREATE INDEX IF NOT EXISTS usage_events_project_at ON usage_events(project, "at");
     CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS memberships_project ON memberships(project);
+    CREATE INDEX IF NOT EXISTS device_codes_expires ON device_codes(expires_at);
+    CREATE INDEX IF NOT EXISTS cli_tokens_user ON cli_tokens(user_id);
+    CREATE INDEX IF NOT EXISTS cli_tokens_access ON cli_tokens(access_token_hash);
+    CREATE INDEX IF NOT EXISTS cli_tokens_refresh ON cli_tokens(refresh_token_hash);
 "#;
 
 fn migrate_space_columns(conn: &Connection) -> Result<()> {
@@ -1371,6 +1396,312 @@ pub fn delete_session(conn: &Connection, token_hash: &str) -> Result<()> {
 pub fn purge_expired_sessions(conn: &Connection) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
     Ok(conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceCodeInfo {
+    pub user_code: String,
+    pub status: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevicePollOutcome {
+    Pending,
+    SlowDown,
+    Denied,
+    Expired,
+    Consumed,
+    NotFound,
+    Approved { user_id: String, project: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliTokenIdentity {
+    pub id: String,
+    pub user_id: String,
+    pub project: String,
+}
+
+pub fn create_device_code(
+    conn: &Connection,
+    device_code_hash: &str,
+    user_code: &str,
+    ttl_secs: i64,
+) -> Result<DateTime<Utc>> {
+    let created_at = Utc::now();
+    let expires_at = created_at + chrono::Duration::seconds(ttl_secs);
+    conn.execute(
+        "INSERT INTO device_codes (device_code_hash, user_code, status, created_at, expires_at) VALUES (?1, ?2, 'pending', ?3, ?4)",
+        params![
+            device_code_hash,
+            user_code,
+            created_at.to_rfc3339(),
+            expires_at.to_rfc3339()
+        ],
+    )?;
+    Ok(expires_at)
+}
+
+pub fn lookup_device_code_by_user_code(
+    conn: &Connection,
+    user_code: &str,
+) -> Result<Option<DeviceCodeInfo>> {
+    let row = conn
+        .query_row(
+            "SELECT user_code, status, expires_at FROM device_codes WHERE user_code = ?1 LIMIT 1",
+            params![user_code],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((user_code, status, expires_raw)) = row else {
+        return Ok(None);
+    };
+    let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|error| Error::Internal(format!("invalid device_code expires_at: {error}")))?;
+    let effective_status = if status == "pending" && expires_at <= Utc::now() {
+        "expired".to_owned()
+    } else {
+        status
+    };
+    Ok(Some(DeviceCodeInfo {
+        user_code,
+        status: effective_status,
+        expires_at,
+    }))
+}
+
+pub fn approve_device_code(
+    conn: &Connection,
+    user_code: &str,
+    user_id: &str,
+    project: &str,
+) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE device_codes SET status = 'approved', user_id = ?1, project = ?2 WHERE user_code = ?3 AND status = 'pending' AND expires_at > ?4",
+        params![user_id, project, user_code, now],
+    )?;
+    if updated == 0 {
+        return Err(Error::Invalid(
+            "verification code is invalid, expired, or already used".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn deny_device_code(conn: &Connection, user_code: &str) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE device_codes SET status = 'denied' WHERE user_code = ?1 AND status = 'pending' AND expires_at > ?2",
+        params![user_code, now],
+    )?;
+    if updated == 0 {
+        return Err(Error::Invalid(
+            "verification code is invalid, expired, or already used".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn poll_device_code(
+    conn: &Connection,
+    device_code_hash: &str,
+    now: DateTime<Utc>,
+    min_interval_secs: i64,
+) -> Result<DevicePollOutcome> {
+    let tx = conn.unchecked_transaction()?;
+    let row = tx
+        .query_row(
+            "SELECT status, user_id, project, expires_at, last_polled_at FROM device_codes WHERE device_code_hash = ?1 LIMIT 1",
+            params![device_code_hash],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((status, user_id, project, expires_raw, last_polled_raw)) = row else {
+        return Ok(DevicePollOutcome::NotFound);
+    };
+    if status == "consumed" {
+        return Ok(DevicePollOutcome::Consumed);
+    }
+    if status == "denied" {
+        return Ok(DevicePollOutcome::Denied);
+    }
+    let expires_at = DateTime::parse_from_rfc3339(&expires_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|error| Error::Internal(format!("invalid device_code expires_at: {error}")))?;
+    if expires_at <= now {
+        return Ok(DevicePollOutcome::Expired);
+    }
+
+    if let Some(last_raw) = last_polled_raw
+        && let Ok(last) = DateTime::parse_from_rfc3339(&last_raw)
+        && now.signed_duration_since(last.with_timezone(&Utc))
+            < chrono::Duration::seconds(min_interval_secs)
+    {
+        return Ok(DevicePollOutcome::SlowDown);
+    }
+
+    let now_rfc3339 = now.to_rfc3339();
+    if status == "pending" {
+        tx.execute(
+            "UPDATE device_codes SET last_polled_at = ?1 WHERE device_code_hash = ?2",
+            params![now_rfc3339, device_code_hash],
+        )?;
+        tx.commit()?;
+        return Ok(DevicePollOutcome::Pending);
+    }
+    if status == "approved" {
+        let updated = tx.execute(
+            "UPDATE device_codes SET status = 'consumed', last_polled_at = ?1 WHERE device_code_hash = ?2 AND status = 'approved'",
+            params![now_rfc3339, device_code_hash],
+        )?;
+        if updated == 0 {
+            return Ok(DevicePollOutcome::Consumed);
+        }
+        tx.commit()?;
+        let Some(user_id) = user_id else {
+            return Err(Error::Internal(
+                "approved device_code missing user_id".into(),
+            ));
+        };
+        let Some(project) = project else {
+            return Err(Error::Internal(
+                "approved device_code missing project".into(),
+            ));
+        };
+        return Ok(DevicePollOutcome::Approved { user_id, project });
+    }
+    Ok(DevicePollOutcome::NotFound)
+}
+
+pub fn purge_expired_device_codes(conn: &Connection) -> Result<usize> {
+    let now = Utc::now().to_rfc3339();
+    Ok(conn.execute(
+        "DELETE FROM device_codes WHERE expires_at <= ?1",
+        params![now],
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_cli_token(
+    conn: &Connection,
+    id: &str,
+    user_id: &str,
+    project: &str,
+    access_token_hash: &str,
+    refresh_token_hash: &str,
+    access_ttl_secs: i64,
+    refresh_ttl_days: i64,
+) -> Result<DateTime<Utc>> {
+    let created_at = Utc::now();
+    let access_expires_at = created_at + chrono::Duration::seconds(access_ttl_secs);
+    let refresh_expires_at = created_at + chrono::Duration::days(refresh_ttl_days);
+    conn.execute(
+        "INSERT INTO cli_tokens (id, user_id, project, access_token_hash, refresh_token_hash, access_expires_at, refresh_expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            user_id,
+            project,
+            access_token_hash,
+            refresh_token_hash,
+            access_expires_at.to_rfc3339(),
+            refresh_expires_at.to_rfc3339(),
+            created_at.to_rfc3339()
+        ],
+    )?;
+    Ok(access_expires_at)
+}
+
+pub fn lookup_cli_access_token(
+    conn: &Connection,
+    access_token_hash: &str,
+) -> Result<Option<CliTokenIdentity>> {
+    let now = Utc::now().to_rfc3339();
+    conn.query_row(
+        "SELECT id, user_id, project FROM cli_tokens WHERE access_token_hash = ?1 AND revoked_at IS NULL AND access_expires_at > ?2 LIMIT 1",
+        params![access_token_hash, now],
+        |row| {
+            Ok(CliTokenIdentity {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                project: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn rotate_cli_refresh_token(
+    conn: &Connection,
+    old_refresh_hash: &str,
+    new_access_hash: &str,
+    new_refresh_hash: &str,
+    access_ttl_secs: i64,
+    refresh_ttl_days: i64,
+) -> Result<Option<(CliTokenIdentity, DateTime<Utc>)>> {
+    let now = Utc::now();
+    let now_rfc3339 = now.to_rfc3339();
+    let new_access_expires_at = now + chrono::Duration::seconds(access_ttl_secs);
+    let new_refresh_expires_at = now + chrono::Duration::days(refresh_ttl_days);
+
+    let tx = conn.unchecked_transaction()?;
+    let identity = tx
+        .query_row(
+            "SELECT id, user_id, project FROM cli_tokens WHERE refresh_token_hash = ?1 AND revoked_at IS NULL AND refresh_expires_at > ?2 LIMIT 1",
+            params![old_refresh_hash, now_rfc3339],
+            |row| {
+                Ok(CliTokenIdentity {
+                    id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    project: row.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    let updated = tx.execute(
+        "UPDATE cli_tokens SET access_token_hash = ?1, refresh_token_hash = ?2, access_expires_at = ?3, refresh_expires_at = ?4 WHERE id = ?5 AND refresh_token_hash = ?6 AND revoked_at IS NULL",
+        params![
+            new_access_hash,
+            new_refresh_hash,
+            new_access_expires_at.to_rfc3339(),
+            new_refresh_expires_at.to_rfc3339(),
+            identity.id,
+            old_refresh_hash
+        ],
+    )?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    tx.commit()?;
+    Ok(Some((identity, new_access_expires_at)))
+}
+
+pub fn revoke_cli_token(conn: &Connection, token_hash: &str) -> Result<usize> {
+    let now = Utc::now().to_rfc3339();
+    Ok(conn.execute(
+        "UPDATE cli_tokens SET revoked_at = ?1 WHERE (refresh_token_hash = ?2 OR access_token_hash = ?2) AND revoked_at IS NULL",
+        params![now, token_hash],
+    )?)
 }
 
 pub fn record_usage(
@@ -2649,5 +2980,120 @@ mod db_tests {
         clear_project_limits(&conn, "alpha").unwrap();
         assert!(project_limit_overrides(&conn, "alpha").unwrap().is_none());
         assert!(project_limits(&conn, "alpha").unwrap().is_none());
+    }
+
+    #[test]
+    fn device_code_enforces_single_use_expiry_and_poll_rate_limit() {
+        let conn = db();
+        let now = Utc::now();
+        create_device_code(&conn, "hash-1", "ABCD-EFGH", 600).unwrap();
+
+        let info = lookup_device_code_by_user_code(&conn, "ABCD-EFGH")
+            .unwrap()
+            .expect("info");
+        assert_eq!(info.status, "pending");
+
+        assert_eq!(
+            poll_device_code(&conn, "hash-1", now, 2).unwrap(),
+            DevicePollOutcome::Pending
+        );
+        // Immediate re-poll within min_interval triggers SlowDown
+        assert_eq!(
+            poll_device_code(&conn, "hash-1", now + chrono::Duration::seconds(1), 2).unwrap(),
+            DevicePollOutcome::SlowDown
+        );
+
+        approve_device_code(&conn, "ABCD-EFGH", "user-1", "proj-1").unwrap();
+        // Second approval fails (single-use)
+        assert!(approve_device_code(&conn, "ABCD-EFGH", "user-1", "proj-1").is_err());
+
+        // Poll after interval consumes the code
+        assert_eq!(
+            poll_device_code(&conn, "hash-1", now + chrono::Duration::seconds(3), 2).unwrap(),
+            DevicePollOutcome::Approved {
+                user_id: "user-1".into(),
+                project: "proj-1".into(),
+            }
+        );
+        // Subsequent poll sees Consumed
+        assert_eq!(
+            poll_device_code(&conn, "hash-1", now + chrono::Duration::seconds(6), 2).unwrap(),
+            DevicePollOutcome::Consumed
+        );
+
+        // Expired code is rejected
+        create_device_code(&conn, "hash-2", "WXYZ-2345", 600).unwrap();
+        assert_eq!(
+            poll_device_code(&conn, "hash-2", now + chrono::Duration::seconds(601), 2).unwrap(),
+            DevicePollOutcome::Expired
+        );
+
+        // Denied code returns Denied
+        create_device_code(&conn, "hash-3", "JKLM-6789", 600).unwrap();
+        deny_device_code(&conn, "JKLM-6789").unwrap();
+        assert_eq!(
+            poll_device_code(&conn, "hash-3", now + chrono::Duration::seconds(3), 2).unwrap(),
+            DevicePollOutcome::Denied
+        );
+    }
+
+    #[test]
+    fn cli_tokens_rotate_and_revoke_cleanly() {
+        let conn = db();
+        create_cli_token(
+            &conn,
+            "tok-id-1",
+            "user-1",
+            "proj-1",
+            "at-hash-1",
+            "rt-hash-1",
+            3600,
+            30,
+        )
+        .unwrap();
+
+        let id = lookup_cli_access_token(&conn, "at-hash-1")
+            .unwrap()
+            .expect("active access token");
+        assert_eq!(id.user_id, "user-1");
+        assert_eq!(id.project, "proj-1");
+
+        // Rotate refresh token
+        let (rotated, _) =
+            rotate_cli_refresh_token(&conn, "rt-hash-1", "at-hash-2", "rt-hash-2", 3600, 30)
+                .unwrap()
+                .expect("rotated");
+        assert_eq!(rotated.id, "tok-id-1");
+
+        // Old access & refresh tokens are now invalid
+        assert!(
+            lookup_cli_access_token(&conn, "at-hash-1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rotate_cli_refresh_token(&conn, "rt-hash-1", "at-hash-3", "rt-hash-3", 3600, 30)
+                .unwrap()
+                .is_none()
+        );
+        // New access token is valid
+        assert!(
+            lookup_cli_access_token(&conn, "at-hash-2")
+                .unwrap()
+                .is_some()
+        );
+
+        // Revocation invalidates both access and refresh tokens
+        assert_eq!(revoke_cli_token(&conn, "rt-hash-2").unwrap(), 1);
+        assert!(
+            lookup_cli_access_token(&conn, "at-hash-2")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rotate_cli_refresh_token(&conn, "rt-hash-2", "at-hash-4", "rt-hash-4", 3600, 30)
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -889,6 +889,55 @@ tr.commit-row td {
   margin-bottom: 8px;
 }
 
+.cli-title-spaced {
+  margin-top: 12px;
+}
+
+.device-intro {
+  font-size: 13px;
+  color: var(--ink-soft);
+  margin-bottom: 12px;
+}
+
+.device-account {
+  font-size: 12.5px;
+  margin-bottom: 16px;
+}
+
+.device-code-input {
+  text-transform: uppercase;
+  font-size: 18px;
+  letter-spacing: 0.12em;
+  text-align: center;
+  padding: 10px 12px;
+}
+
+.device-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.device-actions .btn.primary {
+  flex: 1;
+}
+
+.device-status {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  background: var(--jade-50);
+  border: 1px solid var(--jade-300);
+  color: var(--jade-700);
+}
+
+.device-footer {
+  margin-top: 16px;
+  font-size: 12.5px;
+  text-align: center;
+}
+
 .cli-line {
   display: flex;
   align-items: center;

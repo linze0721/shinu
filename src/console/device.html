@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>shinu: authorize CLI</title>
+<meta name="theme-color" content="#f7f8f9">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%227%22%20fill%3D%22%23f7f8f9%22%2F%3E%3Cpath%20d%3D%22M10%209v14M10%2016h8%22%20stroke%3D%22%23d6dbe0%22%20stroke-width%3D%221.75%22%20stroke-linecap%3D%22round%22%2F%3E%3Ccircle%20cx%3D%2210%22%20cy%3D%229%22%20r%3D%222.75%22%20fill%3D%22%231f7d5b%22%2F%3E%3Ccircle%20cx%3D%2210%22%20cy%3D%2223%22%20r%3D%222.75%22%20fill%3D%22%237fc9a8%22%2F%3E%3Ccircle%20cx%3D%2221%22%20cy%3D%2216%22%20r%3D%222.75%22%20fill%3D%22%231f7d5b%22%2F%3E%3C%2Fsvg%3E">
+<link rel="stylesheet" href="/assets/app.css">
+<script>
+if (location.protocol === 'file:') {
+  var fallbackCss = document.createElement('link');
+  fallbackCss.rel = 'stylesheet';
+  fallbackCss.href = 'app.css';
+  document.head.appendChild(fallbackCss);
+  var fallbackJs = document.createElement('script');
+  fallbackJs.src = 'app.js';
+  fallbackJs.defer = true;
+  document.head.appendChild(fallbackJs);
+}
+</script>
+</head>
+<body class="page-auth" data-page="device">
+<main class="auth-wrap">
+  <div class="auth-card">
+    <div class="auth-masthead">
+      <span class="brand">shinu<span class="brand-accent">.</span></span>
+      <span class="brand-sub">CLI sign-in</span>
+    </div>
+
+    <div class="auth-body">
+      <p class="device-intro">Confirm that the code below matches your terminal to grant CLI and MCP access to your project.</p>
+      <p class="device-account muted" id="device-account"></p>
+
+      <form id="device-form" novalidate>
+        <label class="field">
+          <span>Verification code</span>
+          <input type="text" id="device-code" class="mono device-code-input" placeholder="ABCD-EFGH" autocomplete="off" spellcheck="false" maxlength="9" required>
+        </label>
+        <p class="form-error" id="device-error" role="alert" hidden></p>
+        <p class="device-status" id="device-status" role="status" hidden></p>
+        <div class="device-actions" id="device-actions">
+          <button type="submit" class="btn primary" id="approve-btn">Approve CLI login</button>
+          <button type="button" class="btn" id="deny-btn">Deny</button>
+        </div>
+      </form>
+
+      <p class="device-footer"><a href="/app">Back to console</a></p>
+    </div>
+  </div>
+</main>
+<script src="/assets/app.js" defer></script>
+</body>
+</html>

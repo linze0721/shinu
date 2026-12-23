@@ -1,6 +1,6 @@
 use serde_json::{Map, Value, json};
 use shinu::shell_quote_word;
-use shinu_client::{Client, Endpoint, Response};
+use shinu_client::{Client, Response};
 use std::env;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Write};
@@ -18,7 +18,10 @@ struct Server {
 
 impl Server {
     fn from_env() -> Self {
-        let endpoint = shinu_client::endpoint_value_from_env();
+        let endpoint = env::var("SHINU_ENDPOINT")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_default();
         let token = env::var("SHINU_TOKEN")
             .ok()
             .filter(|value| !value.is_empty());
@@ -26,16 +29,13 @@ impl Server {
     }
 
     fn client(&self) -> Result<Client, String> {
-        let token = self.token.as_deref().ok_or_else(|| {
-            "SHINU_TOKEN is not configured; set SHINU_TOKEN to a Shinu API bearer token before calling a tool"
-                .to_string()
-        })?;
-        if token.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
-            return Err("SHINU_TOKEN must not contain carriage returns or newlines".to_string());
-        }
-        let endpoint =
-            Endpoint::parse_environment(&self.endpoint).map_err(|error| error.to_string())?;
-        Client::new(endpoint, token.to_owned()).map_err(|error| error.to_string())
+        let env_endpoint = if self.endpoint.trim().is_empty() {
+            None
+        } else {
+            Some(self.endpoint.clone())
+        };
+        Client::resolve(None, None, env_endpoint, self.token.clone(), true)
+            .map_err(|error| error.to_string())
     }
 
     fn execute_tool(&self, name: &str, arguments: &Map<String, Value>) -> Result<String, String> {
@@ -2171,5 +2171,17 @@ mod tests {
                 "tool {name} missing from known-tool match"
             );
         }
+    }
+
+    #[test]
+    fn mcp_client_supports_https_and_explicit_token_override() {
+        let server = Server {
+            endpoint: "https://api.example.com".to_owned(),
+            token: Some("ci-bearer-token".to_owned()),
+        };
+        let client = server.client().expect("https client with explicit token");
+        assert!(client.endpoint().is_https());
+        assert_eq!(client.endpoint().port(), 443);
+        assert!(!client.is_refreshable());
     }
 }

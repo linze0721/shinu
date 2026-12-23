@@ -326,7 +326,8 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
             )
             .unwrap();
             std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let output = Command::new(executable)
+            let mut command = Command::new(&executable);
+            command
                 .args([
                     "--exact",
                     "missing_or_failed_worker_falls_back_to_ssh_and_requires_success",
@@ -337,8 +338,20 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
                 .env(
                     "PATH",
                     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-                )
-                .output()
+                );
+            let output = (0..20)
+                .find_map(|attempt| match command.output() {
+                    Ok(output) => Some(Ok(output)),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            && attempt < 19 =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        None
+                    }
+                    Err(error) => Some(Err(error)),
+                })
+                .expect("retry loop always yields a result")
                 .unwrap();
             assert!(
                 output.status.success(),

@@ -23,7 +23,7 @@ use rusqlite::Connection;
 use shinu::{
     Image, http,
     proto::{Req, SnapshotMode},
-    quota::{self, Limits, RateLimiter},
+    quota::{self, Limits, PlanConfig, RateLimiter},
     registry::Registry,
     state::{self, Ckpt, Space, State, Template},
 };
@@ -40,6 +40,9 @@ const SESSION_COOKIE: &str = "shinu_session";
 const SESSION_DEFAULT_DAYS: i64 = 7;
 const SESSION_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const REGISTER_REQUESTS_PER_HOUR: usize = 5;
+const PASSWORD_RESET_REQUESTS_PER_HOUR: usize = 5;
+const PASSWORD_RESET_DEFAULT_MINUTES: i64 = 15;
+const PASSWORD_RESET_NEUTRAL_MESSAGE: &str = "If an account exists for that email, recovery instructions have been sent. If you already have a reset token from your administrator, enter it below.";
 const LOGIN_FAILURE_MESSAGE: &str = "invalid email or password";
 const DUMMY_PASSWORD_HASH: &str = "pbkdf2$210000$0000000000000000000000000000000000000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -101,14 +104,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm_cfg = shinu::VmConfig::from_env()?;
     let net_cfg = shinu::NetConfig::from_env()?;
     let limits = Limits::from_env();
+    let plan = PlanConfig::from_env();
+    let reset_cfg = PasswordResetConfig::from_env();
     // Only the deployment admin may mutate quotas; an unset secret fails closed.
     let admin_token = std::env::var("SHINU_ADMIN_TOKEN")
         .ok()
         .filter(|value| !value.trim().is_empty());
     let rate = RateLimiter::new();
-    // Registration has its own IP-keyed limiter so API traffic cannot consume
-    // the account-creation allowance (and vice versa).
+    // Registration and password recovery each have their own IP-keyed limiters
+    // so API traffic cannot consume account-management allowances.
     let register_rate = RegistrationLimiter::new();
+    let reset_rate = RegistrationLimiter::with_policy(
+        PASSWORD_RESET_REQUESTS_PER_HOUR,
+        "password reset rate limit exceeded: 5 requests per hour",
+    );
 
     let listen = std::env::var("SHINU_LISTEN")
         .ok()
@@ -120,8 +129,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm_cfg = Arc::new(vm_cfg);
     let net_cfg = Arc::new(net_cfg);
     let limits = Arc::new(limits);
+    let plan = Arc::new(plan);
+    let reset_cfg = Arc::new(reset_cfg);
     let rate = Arc::new(rate);
     let register_rate = Arc::new(register_rate);
+    let reset_rate = Arc::new(reset_rate);
     let admin_token = Arc::new(admin_token);
     let mut registry = Registry::new();
     registry.storage.policy = quota::StoragePolicy::from_env()?;
@@ -192,14 +204,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let purge_result = {
                 let connection = lock_db(&sweep_db);
-                state::purge_expired_sessions(&connection)
+                let sessions = state::purge_expired_sessions(&connection);
+                let resets = state::purge_expired_password_resets(&connection);
+                (sessions, resets)
             };
-            match purge_result {
+            match purge_result.0 {
                 Ok(removed) if removed > 0 => {
                     eprintln!("session sweep removed {removed} expired sessions");
                 }
                 Ok(_) => {}
                 Err(error) => eprintln!("session sweep: {error}"),
+            }
+            match purge_result.1 {
+                Ok(removed) if removed > 0 => {
+                    eprintln!("password reset sweep removed {removed} expired tokens");
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("password reset sweep: {error}"),
             }
             sweep_jobs.purge_retention();
         }
@@ -220,8 +241,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let connection_vm_cfg = Arc::clone(&vm_cfg);
                 let connection_net_cfg = Arc::clone(&net_cfg);
                 let connection_limits = Arc::clone(&limits);
+                let connection_plan = Arc::clone(&plan);
+                let connection_reset_cfg = Arc::clone(&reset_cfg);
                 let connection_rate = Arc::clone(&rate);
                 let connection_register_rate = Arc::clone(&register_rate);
+                let connection_reset_rate = Arc::clone(&reset_rate);
                 let connection_registry = Arc::clone(&registry);
                 let connection_admin_token = Arc::clone(&admin_token);
                 let connection_jobs = Arc::clone(&jobs);
@@ -232,8 +256,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         vm_cfg: connection_vm_cfg.as_ref(),
                         net_cfg: connection_net_cfg.as_ref(),
                         limits: connection_limits.as_ref(),
+                        plan: connection_plan.as_ref(),
+                        reset_cfg: connection_reset_cfg.as_ref(),
                         rate: connection_rate.as_ref(),
                         register_rate: connection_register_rate.as_ref(),
+                        reset_rate: connection_reset_rate.as_ref(),
                         registry: connection_registry.as_ref(),
                         jobs: Some(connection_jobs),
                         admin_token: connection_admin_token.as_deref(),
@@ -248,14 +275,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PasswordResetConfig {
+    webhook_url: Option<String>,
+    webhook_secret: Option<String>,
+    ttl_minutes: i64,
+}
+
+impl Default for PasswordResetConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: None,
+            webhook_secret: None,
+            ttl_minutes: PASSWORD_RESET_DEFAULT_MINUTES,
+        }
+    }
+}
+
+impl PasswordResetConfig {
+    fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let webhook_url = lookup("SHINU_PASSWORD_RESET_WEBHOOK")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| {
+                !value.is_empty()
+                    && !value
+                        .bytes()
+                        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+                    && (value.starts_with("http://") || value.starts_with("https://"))
+            });
+        let webhook_secret = lookup("SHINU_PASSWORD_RESET_WEBHOOK_SECRET")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| {
+                !value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_control())
+            });
+        let ttl_minutes = lookup("SHINU_PASSWORD_RESET_MINUTES")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|minutes| (1..=1440).contains(minutes))
+            .unwrap_or(PASSWORD_RESET_DEFAULT_MINUTES);
+        Self {
+            webhook_url,
+            webhook_secret,
+            ttl_minutes,
+        }
+    }
+}
+
 struct Ctx<'a> {
     root: &'a Path,
     db: &'a Mutex<Connection>,
     vm_cfg: &'a shinu::VmConfig,
     net_cfg: &'a shinu::NetConfig,
     limits: &'a Limits,
+    plan: &'a PlanConfig,
+    reset_cfg: &'a PasswordResetConfig,
     rate: &'a RateLimiter,
     register_rate: &'a RegistrationLimiter,
+    reset_rate: &'a RegistrationLimiter,
     registry: &'a Registry,
     jobs: Option<Arc<JobRuntime>>,
     admin_token: Option<&'a str>,
@@ -941,21 +1023,45 @@ impl BufRead for RequestReader<'_> {
 }
 
 struct RegistrationLimiter {
-    // quota::RateLimiter is a 60-second per-project limiter; registration is
-    // intentionally a separate one-hour per-IP policy, so the semantics differ.
+    // quota::RateLimiter is a 60-second per-project limiter; registration and
+    // password recovery are separate one-hour per-IP policies.
     requests: Mutex<HashMap<String, VecDeque<Instant>>>,
+    max_per_hour: usize,
+    exceeded_message: &'static str,
 }
 
 impl RegistrationLimiter {
     fn new() -> Self {
+        Self::with_policy(
+            REGISTER_REQUESTS_PER_HOUR,
+            "registration rate limit exceeded: 5 registrations per hour",
+        )
+    }
+
+    fn with_policy(max_per_hour: usize, exceeded_message: &'static str) -> Self {
         Self {
             requests: Mutex::new(HashMap::new()),
+            max_per_hour,
+            exceeded_message,
         }
     }
 
+    #[cfg(test)]
     fn check(&self, ip: &str) -> shinu::Result<()> {
+        self.check_with_retry(ip)
+            .map_err(|(message, _)| shinu::Error::Quota(message))
+    }
+
+    fn check_with_retry(&self, ip: &str) -> std::result::Result<(), (String, u64)> {
+        self.check_at_with_retry(ip, Instant::now())
+    }
+
+    fn check_at_with_retry(
+        &self,
+        ip: &str,
+        now: Instant,
+    ) -> std::result::Result<(), (String, u64)> {
         const WINDOW: Duration = Duration::from_hours(1);
-        let now = Instant::now();
         let mut requests = self
             .requests
             .lock()
@@ -970,10 +1076,13 @@ impl RegistrationLimiter {
         }
         requests.retain(|_, timestamps| !timestamps.is_empty());
         if let Some(timestamps) = requests.get_mut(ip) {
-            if timestamps.len() >= REGISTER_REQUESTS_PER_HOUR {
-                return Err(shinu::Error::Quota(
-                    "registration rate limit exceeded: 5 registrations per hour".into(),
-                ));
+            if timestamps.len() >= self.max_per_hour {
+                let oldest = timestamps.front().copied().unwrap_or(now);
+                let elapsed = now.saturating_duration_since(oldest);
+                let remaining = WINDOW.saturating_sub(elapsed);
+                let retry_after_secs =
+                    (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
+                return Err((self.exceeded_message.to_owned(), retry_after_secs));
             }
             timestamps.push_back(now);
             return Ok(());
@@ -3819,6 +3928,11 @@ fn limits_value(ctx: &Ctx<'_>, project: &str) -> shinu::Result<Value> {
             "disk_mib": used_disk,
             "running": used_running,
         },
+        "plan": {
+            "name": ctx.plan.name,
+            "upgrade_url": ctx.plan.upgrade_url,
+            "support_url": ctx.plan.support_url,
+        },
     }))
 }
 fn patch_project_limits(ctx: &Ctx<'_>, project: &str, body: &[u8]) -> shinu::Result<Value> {
@@ -4554,14 +4668,18 @@ enum Endpoint {
     Root,
     LoginPage,
     RegisterPage,
+    ResetPage,
     AppPage,
     Asset(&'static str),
     ConsoleRegister,
     ConsoleLogin,
     ConsoleLogout,
+    ConsolePasswordResetRequest,
+    ConsolePasswordResetConfirm,
     ConsoleMe,
     ConsoleTokens,
     ConsoleToken(String),
+    AdminPasswordReset,
     Spaces,
     Templates,
     Template(String),
@@ -4605,14 +4723,18 @@ fn route(path: &str) -> Option<Endpoint> {
         "/" => return Some(Endpoint::Root),
         "/login" => return Some(Endpoint::LoginPage),
         "/register" => return Some(Endpoint::RegisterPage),
+        "/reset" => return Some(Endpoint::ResetPage),
         "/app" => return Some(Endpoint::AppPage),
         "/assets/app.css" => return Some(Endpoint::Asset("/assets/app.css")),
         "/assets/app.js" => return Some(Endpoint::Asset("/assets/app.js")),
         "/console/register" => return Some(Endpoint::ConsoleRegister),
         "/console/login" => return Some(Endpoint::ConsoleLogin),
         "/console/logout" => return Some(Endpoint::ConsoleLogout),
+        "/console/password-reset/request" => return Some(Endpoint::ConsolePasswordResetRequest),
+        "/console/password-reset/confirm" => return Some(Endpoint::ConsolePasswordResetConfirm),
         "/console/me" => return Some(Endpoint::ConsoleMe),
         "/console/tokens" => return Some(Endpoint::ConsoleTokens),
+        "/v1/admin/password-reset" => return Some(Endpoint::AdminPasswordReset),
         _ => {}
     }
     if let Some(endpoint) = proxy_route(path_without_query, query) {
@@ -4886,13 +5008,17 @@ fn method_allowed(endpoint: &Endpoint, method: &str) -> bool {
         Endpoint::Root
         | Endpoint::LoginPage
         | Endpoint::RegisterPage
+        | Endpoint::ResetPage
         | Endpoint::AppPage
         | Endpoint::Asset(_)
         | Endpoint::ConsoleMe
         | Endpoint::Images => method == "GET",
-        Endpoint::ConsoleRegister | Endpoint::ConsoleLogin | Endpoint::ConsoleLogout => {
-            method == "POST"
-        }
+        Endpoint::ConsoleRegister
+        | Endpoint::ConsoleLogin
+        | Endpoint::ConsoleLogout
+        | Endpoint::ConsolePasswordResetRequest
+        | Endpoint::ConsolePasswordResetConfirm
+        | Endpoint::AdminPasswordReset => method == "POST",
         Endpoint::ConsoleTokens => method == "GET" || method == "POST",
         Endpoint::ConsoleToken(_) => method == "DELETE",
         Endpoint::Spaces => method == "GET" || method == "POST",
@@ -7123,6 +7249,7 @@ fn issue_session(ctx: &Ctx<'_>, user_id: &str, secure: bool) -> shinu::Result<St
     ))
 }
 
+#[cfg(test)]
 fn register_console(
     ctx: &Ctx<'_>,
     body: &[u8],
@@ -7132,6 +7259,14 @@ fn register_console(
     // Registration uses a dedicated one-hour per-IP limiter; the project API
     // limiter has different minute-window semantics and must not be reused.
     ctx.register_rate.check(ip)?;
+    register_console_inner(ctx, body, secure)
+}
+
+fn register_console_inner(
+    ctx: &Ctx<'_>,
+    body: &[u8],
+    secure: bool,
+) -> shinu::Result<(Value, String)> {
     let (email, password) = parse_credentials(body, true)?;
     {
         let connection = lock_db(ctx.db);
@@ -7143,6 +7278,187 @@ fn register_console(
     let (user_id, project) = state::create_user(&lock_db(ctx.db), &email, &password_hash)?;
     let cookie = issue_session(ctx, &user_id, secure)?;
     Ok((json!({ "user_id": user_id, "project": project }), cookie))
+}
+
+fn parse_email_body(body: &[u8]) -> shinu::Result<String> {
+    let value = parse_body(body)?;
+    let email = value
+        .get("email")
+        .and_then(Value::as_str)
+        .ok_or_else(|| shinu::Error::Invalid("email must be a string".into()))?;
+    normalize_email(email)
+}
+
+fn deliver_password_reset_webhook(
+    cfg: &PasswordResetConfig,
+    email: &str,
+    token: &str,
+    expires_at: DateTime<Utc>,
+) -> shinu::Result<()> {
+    let Some(url) = cfg.webhook_url.as_deref() else {
+        return Ok(());
+    };
+    let payload = serde_json::to_vec(&json!({
+        "email": email,
+        "token": token,
+        "expires_at": expires_at.to_rfc3339(),
+    }))?;
+    if let Some(rest) = url.strip_prefix("http://") {
+        let (authority, path) = rest
+            .find('/')
+            .map_or((rest, "/"), |index| rest.split_at(index));
+        let addr = if authority.contains(':') {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        };
+        let mut stream = TcpStream::connect(&addr)?;
+        let timeout = Some(Duration::from_secs(10));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        )?;
+        if let Some(secret) = cfg.webhook_secret.as_deref() {
+            write!(stream, "Authorization: Bearer {secret}\r\n")?;
+        }
+        write!(stream, "Connection: close\r\n\r\n")?;
+        stream.write_all(&payload)?;
+        stream.flush()?;
+        let mut status_line = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut status_line)?;
+        let ok = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .is_some_and(|code| (200..300).contains(&code));
+        if !ok {
+            return Err(shinu::Error::Internal(format!(
+                "password reset webhook returned unexpected status: {}",
+                status_line.trim()
+            )));
+        }
+        return Ok(());
+    }
+
+    let mut command = Command::new("curl");
+    command
+        .args([
+            "-sSf",
+            "--max-time",
+            "10",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(secret) = cfg.webhook_secret.as_deref() {
+        command.args(["-H", &format!("Authorization: Bearer {secret}")]);
+    }
+    command.arg(url);
+    let mut child = command.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&payload)?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(shinu::Error::Internal(format!(
+            "password reset webhook failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn issue_password_reset_token(
+    ctx: &Ctx<'_>,
+    user_id: &str,
+) -> shinu::Result<(String, DateTime<Utc>)> {
+    let plain = shinu::auth::new_session_token()?;
+    let token_hash = shinu::sha256_hex(plain.as_bytes());
+    let expires_at = state::create_password_reset(
+        &lock_db(ctx.db),
+        &token_hash,
+        user_id,
+        ctx.reset_cfg.ttl_minutes,
+    )?;
+    Ok((plain, expires_at))
+}
+
+fn request_password_reset_inner(ctx: &Ctx<'_>, body: &[u8]) -> shinu::Result<Value> {
+    let email = parse_email_body(body)?;
+    // Only mint and deliver when a reset webhook is configured and the account
+    // exists; never reveal account existence or webhook status to the caller.
+    if ctx.reset_cfg.webhook_url.is_some() {
+        let user = state::find_user_by_email(&lock_db(ctx.db), &email)?;
+        if let Some((user_id, _)) = user {
+            match issue_password_reset_token(ctx, &user_id) {
+                Ok((token, expires_at)) => {
+                    if let Err(error) =
+                        deliver_password_reset_webhook(ctx.reset_cfg, &email, &token, expires_at)
+                    {
+                        eprintln!("password reset webhook delivery failed: {error}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("password reset token issuance failed: {error}");
+                }
+            }
+        }
+    }
+    Ok(json!({ "message": PASSWORD_RESET_NEUTRAL_MESSAGE }))
+}
+
+fn confirm_password_reset(ctx: &Ctx<'_>, body: &[u8]) -> shinu::Result<(Value, String)> {
+    let value = parse_body(body)?;
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| shinu::Error::Invalid("reset token is required".into()))?;
+    let password = value
+        .get("password")
+        .and_then(Value::as_str)
+        .ok_or_else(|| shinu::Error::Invalid("password must be a string".into()))?;
+    if password.chars().count() < 12 {
+        return Err(shinu::Error::Invalid(
+            "password must be at least 12 characters".into(),
+        ));
+    }
+    let token_hash = shinu::sha256_hex(token.as_bytes());
+    let password_hash = shinu::auth::hash_password(password)?;
+    let consumed = state::consume_password_reset(&lock_db(ctx.db), &token_hash, &password_hash)?;
+    if !consumed {
+        return Err(shinu::Error::Invalid(
+            "invalid or expired reset token".into(),
+        ));
+    }
+    Ok((
+        json!({ "message": "Password updated. You can now log in with your new password." }),
+        http::clear_cookie(SESSION_COOKIE),
+    ))
+}
+
+fn admin_issue_password_reset(ctx: &Ctx<'_>, body: &[u8]) -> shinu::Result<Value> {
+    let email = parse_email_body(body)?;
+    let user = state::find_user_by_email(&lock_db(ctx.db), &email)?;
+    let Some((user_id, _)) = user else {
+        return Err(shinu::Error::NotFound("user not found".into()));
+    };
+    let (token, expires_at) = issue_password_reset_token(ctx, &user_id)?;
+    Ok(json!({
+        "token": token,
+        "expires_at": expires_at.to_rfc3339(),
+    }))
 }
 
 fn login_console(ctx: &Ctx<'_>, body: &[u8], secure: bool) -> shinu::Result<(Value, String)> {
@@ -7241,15 +7557,101 @@ fn delete_console_token(ctx: &Ctx<'_>, project: &str, prefix: &str) -> shinu::Re
     Ok(json!({}))
 }
 
-fn respond_error(stream: &mut impl Write, status: u16, error: &shinu::Error) -> shinu::Result<()> {
-    let body = if status >= 500 {
-        eprintln!("{error}");
-        json!({ "error": "internal server error" })
+fn quota_error_code(message: &str) -> &'static str {
+    if message.starts_with("rate limit exceeded:") {
+        "rate_limit_exceeded"
+    } else if message.starts_with("registration rate limit exceeded:") {
+        "registration_rate_limit_exceeded"
+    } else if message.starts_with("password reset rate limit exceeded:") {
+        "password_reset_rate_limit_exceeded"
+    } else if message.starts_with("space limit reached") {
+        "space_limit_reached"
+    } else if message.starts_with("disk limit exceeded") {
+        "disk_limit_exceeded"
+    } else if message.starts_with("vcpus limit exceeded") {
+        "vcpu_limit_exceeded"
+    } else if message.starts_with("memory limit exceeded") {
+        "memory_limit_exceeded"
+    } else if message.starts_with("running VM limit reached") {
+        "running_vm_limit_reached"
+    } else if message.starts_with("write_cap_exceeded:") {
+        "write_cap_exceeded"
+    } else if message.starts_with("template limit exceeded:") {
+        "template_limit_exceeded"
+    } else if message.starts_with("project active detached job limit") {
+        "job_limit_exceeded"
     } else {
-        json!({ "error": error.to_string() })
-    };
+        "quota_exceeded"
+    }
+}
+
+fn is_rate_limit_code(code: &str) -> bool {
+    matches!(
+        code,
+        "rate_limit_exceeded"
+            | "registration_rate_limit_exceeded"
+            | "password_reset_rate_limit_exceeded"
+    )
+}
+
+fn respond_error_with_plan(
+    stream: &mut impl Write,
+    status: u16,
+    error: &shinu::Error,
+    plan: Option<&PlanConfig>,
+    retry_after_secs: Option<u64>,
+) -> shinu::Result<()> {
+    if status >= 500 {
+        eprintln!("{error}");
+        http::respond(stream, status, &json!({ "error": "internal server error" }))?;
+        return Ok(());
+    }
+    if status == 429 {
+        let raw_message = match error {
+            shinu::Error::Quota(message) => message.as_str(),
+            _ => "",
+        };
+        let code = quota_error_code(raw_message);
+        let mut display = error.to_string();
+        let mut payload = serde_json::Map::new();
+        payload.insert("code".into(), Value::String(code.to_owned()));
+        if let Some(secs) = retry_after_secs {
+            payload.insert("retry_after_seconds".into(), json!(secs));
+        }
+        if let Some(plan) = plan {
+            if !is_rate_limit_code(code) {
+                if let Some(upgrade_url) = plan.upgrade_url.as_deref() {
+                    display.push_str("; upgrade at ");
+                    display.push_str(upgrade_url);
+                } else if let Some(support_url) = plan.support_url.as_deref() {
+                    display.push_str("; contact support at ");
+                    display.push_str(support_url);
+                }
+            }
+            if let Some(upgrade_url) = plan.upgrade_url.as_deref() {
+                payload.insert("upgrade_url".into(), Value::String(upgrade_url.to_owned()));
+            }
+            if let Some(support_url) = plan.support_url.as_deref() {
+                payload.insert("support_url".into(), Value::String(support_url.to_owned()));
+            }
+        }
+        payload.insert("error".into(), Value::String(display));
+        let body = Value::Object(payload);
+        if let Some(secs) = retry_after_secs {
+            let header_value = secs.to_string();
+            http::respond_with_headers(stream, status, &body, &[("Retry-After", &header_value)])?;
+        } else {
+            http::respond(stream, status, &body)?;
+        }
+        return Ok(());
+    }
+    let body = json!({ "error": error.to_string() });
     http::respond(stream, status, &body)?;
     Ok(())
+}
+
+fn respond_error(stream: &mut impl Write, status: u16, error: &shinu::Error) -> shinu::Result<()> {
+    respond_error_with_plan(stream, status, error, None, None)
 }
 
 fn is_console_path(path: &str) -> bool {
@@ -7376,7 +7778,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             }
             return Ok(());
         }
-        Endpoint::LoginPage | Endpoint::RegisterPage => {
+        Endpoint::LoginPage | Endpoint::RegisterPage | Endpoint::ResetPage => {
             http::respond_html(&mut stream, 200, AUTH_HTML)?;
             return Ok(());
         }
@@ -7398,11 +7800,78 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             return Ok(());
         }
         Endpoint::ConsoleRegister => {
+            if let Err((message, retry_after)) = ctx.register_rate.check_with_retry(&client_ip) {
+                let error = shinu::Error::Quota(message);
+                respond_error_with_plan(
+                    &mut stream,
+                    429,
+                    &error,
+                    Some(ctx.plan),
+                    Some(retry_after),
+                )?;
+                return Ok(());
+            }
             let secure = request_is_secure(&request);
-            match register_console(ctx, &request.body, &client_ip, secure) {
+            match register_console_inner(ctx, &request.body, secure) {
                 Ok((body, cookie)) => {
                     http::respond_with_cookie(&mut stream, 201, &body, &cookie)?;
                 }
+                Err(error) => respond_error_with_plan(
+                    &mut stream,
+                    http::status_for(&error),
+                    &error,
+                    Some(ctx.plan),
+                    None,
+                )?,
+            }
+            return Ok(());
+        }
+        Endpoint::ConsolePasswordResetRequest => {
+            if let Err((message, retry_after)) = ctx.reset_rate.check_with_retry(&client_ip) {
+                let error = shinu::Error::Quota(message);
+                respond_error_with_plan(
+                    &mut stream,
+                    429,
+                    &error,
+                    Some(ctx.plan),
+                    Some(retry_after),
+                )?;
+                return Ok(());
+            }
+            match request_password_reset_inner(ctx, &request.body) {
+                Ok(body) => http::respond(&mut stream, 200, &body)?,
+                Err(error) => respond_error_with_plan(
+                    &mut stream,
+                    http::status_for(&error),
+                    &error,
+                    Some(ctx.plan),
+                    None,
+                )?,
+            }
+            return Ok(());
+        }
+        Endpoint::ConsolePasswordResetConfirm => {
+            match confirm_password_reset(ctx, &request.body) {
+                Ok((body, cookie)) => {
+                    http::respond_with_cookie(&mut stream, 200, &body, &cookie)?;
+                }
+                Err(error) => respond_error_with_plan(
+                    &mut stream,
+                    http::status_for(&error),
+                    &error,
+                    Some(ctx.plan),
+                    None,
+                )?,
+            }
+            return Ok(());
+        }
+        Endpoint::AdminPasswordReset => {
+            if let Err(error) = require_admin_token(ctx, &request) {
+                respond_error(&mut stream, http::status_for(&error), &error)?;
+                return Ok(());
+            }
+            match admin_issue_password_reset(ctx, &request.body) {
+                Ok(body) => http::respond(&mut stream, 201, &body)?,
                 Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
             }
             return Ok(());
@@ -7529,8 +7998,15 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             return Ok(());
         }
     };
-    if let Err(error) = ctx.rate.check(project, effective.api_per_min) {
-        respond_error(&mut stream, http::status_for(&error), &error)?;
+    if let Err(exceeded) = ctx.rate.check_with_retry(project, effective.api_per_min) {
+        let error = shinu::Error::Quota(exceeded.message);
+        respond_error_with_plan(
+            &mut stream,
+            429,
+            &error,
+            Some(ctx.plan),
+            Some(exceeded.retry_after_secs),
+        )?;
         return Ok(());
     }
 
@@ -7558,7 +8034,13 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
                 record_usage(ctx.db, project, "api_call", None, 1)?;
                 http::respond(&mut stream, 200, &value)?;
             }
-            Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+            Err(error) => respond_error_with_plan(
+                &mut stream,
+                http::status_for(&error),
+                &error,
+                Some(ctx.plan),
+                None,
+            )?,
         }
         return Ok(());
     }
@@ -7599,7 +8081,13 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
                 record_usage(ctx.db, project, "api_call", None, 1)?;
             }
             Err(error) => {
-                respond_error(&mut stream, http::status_for(&error), &error)?;
+                respond_error_with_plan(
+                    &mut stream,
+                    http::status_for(&error),
+                    &error,
+                    Some(ctx.plan),
+                    None,
+                )?;
             }
         }
         return Ok(());
@@ -7783,7 +8271,13 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             record_usage(ctx.db, project, "api_call", None, 1)?;
             http::respond(&mut stream, status, &value)?;
         }
-        Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+        Err(error) => respond_error_with_plan(
+            &mut stream,
+            http::status_for(&error),
+            &error,
+            Some(ctx.plan),
+            None,
+        )?,
     }
     Ok(())
 }
@@ -9044,6 +9538,25 @@ esac
             LazyLock::new(super::RegistrationLimiter::new);
         &RATE
     }
+    fn test_reset_rate() -> &'static super::RegistrationLimiter {
+        static RATE: LazyLock<super::RegistrationLimiter> = LazyLock::new(|| {
+            super::RegistrationLimiter::with_policy(
+                super::PASSWORD_RESET_REQUESTS_PER_HOUR,
+                "password reset rate limit exceeded: 5 requests per hour",
+            )
+        });
+        &RATE
+    }
+    fn test_plan() -> &'static shinu::quota::PlanConfig {
+        static PLAN: LazyLock<shinu::quota::PlanConfig> =
+            LazyLock::new(shinu::quota::PlanConfig::default);
+        &PLAN
+    }
+    fn test_reset_cfg() -> &'static super::PasswordResetConfig {
+        static CFG: LazyLock<super::PasswordResetConfig> =
+            LazyLock::new(super::PasswordResetConfig::default);
+        &CFG
+    }
 
     fn store_state(root: &std::path::Path, value: &State) {
         let connection = state::open(root).expect("open test database");
@@ -9063,8 +9576,11 @@ esac
             vm_cfg,
             net_cfg,
             limits: test_limits(),
+            plan: test_plan(),
+            reset_cfg: test_reset_cfg(),
             rate: test_rate(),
             register_rate: test_register_rate(),
+            reset_rate: test_reset_rate(),
             registry,
             jobs: None,
             admin_token: None,
@@ -10687,8 +11203,11 @@ esac
             vm_cfg: &vm_cfg,
             net_cfg: &net_cfg,
             limits: &global,
+            plan: test_plan(),
+            reset_cfg: test_reset_cfg(),
             rate: &rate,
             register_rate: test_register_rate(),
+            reset_rate: test_reset_rate(),
             registry: &registry,
             jobs: None,
             admin_token: None,
@@ -11096,8 +11615,11 @@ esac
             vm_cfg: &vm_cfg,
             net_cfg: &net_cfg,
             limits: &limits,
+            plan: test_plan(),
+            reset_cfg: test_reset_cfg(),
             rate: &rate,
             register_rate: &register_rate,
+            reset_rate: test_reset_rate(),
             registry: &registry,
             jobs: None,
             admin_token: None,
@@ -12517,8 +13039,11 @@ esac
             vm_cfg: &VM_CONFIG,
             net_cfg: &NET_CONFIG,
             limits: test_limits(),
+            plan: test_plan(),
+            reset_cfg: test_reset_cfg(),
             rate: test_rate(),
             register_rate: test_register_rate(),
+            reset_rate: test_reset_rate(),
             registry,
             jobs: None,
             admin_token: None,
@@ -12958,6 +13483,409 @@ esac
         .unwrap();
         let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quota_429_responses_include_distinct_codes_and_optional_links() {
+        let unconfigured = shinu::quota::PlanConfig::default();
+        let cases = [
+            (
+                shinu::quota::check_space_limit(
+                    5,
+                    &Limits {
+                        max_spaces: 5,
+                        ..*test_limits()
+                    },
+                )
+                .unwrap_err(),
+                "space_limit_reached",
+            ),
+            (
+                shinu::quota::check_disk_limit(
+                    100,
+                    1,
+                    &Limits {
+                        max_disk_mib: 100,
+                        ..*test_limits()
+                    },
+                )
+                .unwrap_err(),
+                "disk_limit_exceeded",
+            ),
+            (
+                shinu::quota::check_vcpu_limit(
+                    17,
+                    &Limits {
+                        max_vcpus: 16,
+                        ..*test_limits()
+                    },
+                )
+                .unwrap_err(),
+                "vcpu_limit_exceeded",
+            ),
+            (
+                shinu::quota::check_mem_limit(
+                    2048,
+                    &Limits {
+                        max_mem_mib: 1024,
+                        ..*test_limits()
+                    },
+                )
+                .unwrap_err(),
+                "memory_limit_exceeded",
+            ),
+            (
+                shinu::quota::check_running_limit(
+                    2,
+                    &Limits {
+                        max_running: 2,
+                        ..*test_limits()
+                    },
+                )
+                .unwrap_err(),
+                "running_vm_limit_reached",
+            ),
+        ];
+
+        for (error, expected_code) in &cases {
+            let mut buf = Vec::new();
+            super::respond_error_with_plan(&mut buf, 429, error, Some(&unconfigured), None)
+                .unwrap();
+            let raw = String::from_utf8(buf).unwrap();
+            assert!(raw.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+            let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+            let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(json["code"], *expected_code);
+            let msg = json["error"].as_str().unwrap();
+            assert!(
+                !msg.contains("upgrade"),
+                "unconfigured plan must omit dead-end upgrade copy: {msg}"
+            );
+            assert!(json.get("upgrade_url").is_none());
+            assert!(json.get("support_url").is_none());
+        }
+
+        let configured = shinu::quota::PlanConfig {
+            name: "Pro".into(),
+            upgrade_url: Some("https://shinu.example/upgrade".into()),
+            support_url: Some("mailto:support@shinu.example".into()),
+        };
+        let mut buf = Vec::new();
+        super::respond_error_with_plan(&mut buf, 429, &cases[0].0, Some(&configured), None)
+            .unwrap();
+        let raw = String::from_utf8(buf).unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["code"], "space_limit_reached");
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("https://shinu.example/upgrade")
+        );
+        assert_eq!(json["upgrade_url"], "https://shinu.example/upgrade");
+        assert_eq!(json["support_url"], "mailto:support@shinu.example");
+    }
+
+    #[test]
+    fn rate_limit_429_responses_emit_retry_after_and_codes() {
+        let root = test_root("rate-limit-429-http");
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let token = shinu::token::mint().unwrap();
+        shinu::token::store(
+            &root,
+            &[shinu::token::Token {
+                hash: shinu::token::hash(&token),
+                project: "project-rl".into(),
+                created_at: Utc::now(),
+            }],
+        )
+        .unwrap();
+
+        let limits = Limits {
+            api_per_min: 1,
+            ..*test_limits()
+        };
+        let plan = shinu::quota::PlanConfig {
+            name: "Team".into(),
+            upgrade_url: Some("https://shinu.example/upgrade".into()),
+            support_url: Some("https://shinu.example/support".into()),
+        };
+        let rate = RateLimiter::new();
+        let register_rate = super::RegistrationLimiter::with_policy(
+            1,
+            "registration rate limit exceeded: 5 registrations per hour",
+        );
+        let reset_rate = super::RegistrationLimiter::with_policy(
+            1,
+            "password reset rate limit exceeded: 5 requests per hour",
+        );
+
+        let run_http = |raw_request: &str| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req_bytes = raw_request.as_bytes().to_vec();
+            let client = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.write_all(&req_bytes).unwrap();
+                let mut resp = String::new();
+                stream.read_to_string(&mut resp).unwrap();
+                resp
+            });
+            let (server_stream, _) = listener.accept().unwrap();
+            let ctx = super::Ctx {
+                root: &root,
+                db: &db,
+                vm_cfg: &vm_cfg,
+                net_cfg: &net_cfg,
+                limits: &limits,
+                plan: &plan,
+                reset_cfg: test_reset_cfg(),
+                rate: &rate,
+                register_rate: &register_rate,
+                reset_rate: &reset_rate,
+                registry: &registry,
+                jobs: None,
+                admin_token: Some("admin-secret"),
+            };
+            super::serve_connection(server_stream, &ctx).unwrap();
+            client.join().unwrap()
+        };
+
+        // First /v1/limits call succeeds and exposes plan metadata.
+        let limits_req = format!(
+            "GET /v1/limits HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let first = run_http(&limits_req);
+        assert!(first.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, first_body) = first.split_once("\r\n\r\n").unwrap();
+        let first_json: serde_json::Value = serde_json::from_str(first_body).unwrap();
+        assert_eq!(first_json["plan"]["name"], "Team");
+        assert_eq!(
+            first_json["plan"]["upgrade_url"],
+            "https://shinu.example/upgrade"
+        );
+        assert_eq!(
+            first_json["plan"]["support_url"],
+            "https://shinu.example/support"
+        );
+
+        // Second /v1/limits call hits project API rate limit -> 429 + Retry-After + code.
+        let second = run_http(&limits_req);
+        assert!(second.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+        let (headers, body) = second.split_once("\r\n\r\n").unwrap();
+        let retry_after: u64 = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Retry-After: "))
+            .expect("Retry-After header present")
+            .trim()
+            .parse()
+            .expect("Retry-After is an integer");
+        assert!((1..=60).contains(&retry_after));
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["code"], "rate_limit_exceeded");
+        assert!(json["error"].as_str().unwrap().contains("rate limit"));
+
+        // Registration rate limit -> 429 + Retry-After + code.
+        let reg_body = r#"{"email":"a@example.com","password":"correct-horse-battery"}"#;
+        let reg_req = format!(
+            "POST /console/register HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{reg_body}",
+            reg_body.len()
+        );
+        let reg_first = run_http(&reg_req);
+        assert!(reg_first.starts_with("HTTP/1.1 201 Created\r\n"));
+        let reg_second = run_http(&reg_req);
+        assert!(reg_second.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+        let (reg_headers, reg_resp_body) = reg_second.split_once("\r\n\r\n").unwrap();
+        let reg_retry: u64 = reg_headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Retry-After: "))
+            .expect("Retry-After header on registration 429")
+            .trim()
+            .parse()
+            .expect("Retry-After is an integer");
+        assert!((1..=3600).contains(&reg_retry));
+        let reg_json: serde_json::Value = serde_json::from_str(reg_resp_body).unwrap();
+        assert_eq!(reg_json["code"], "registration_rate_limit_exceeded");
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn password_recovery_flow_resets_password_revokes_sessions_and_never_leaks_email() {
+        let root = test_root("password-recovery-flow");
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+
+        // Start a local webhook listener to verify optional webhook delivery.
+        let webhook_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let webhook_addr = webhook_listener.local_addr().unwrap();
+        let webhook_thread = std::thread::spawn(move || {
+            let (mut conn, _) = webhook_listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&mut conn);
+            let req = shinu::http::parse(&mut reader).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            req
+        });
+
+        let reset_cfg = super::PasswordResetConfig {
+            webhook_url: Some(format!("http://{webhook_addr}/hook")),
+            webhook_secret: Some("hook-secret".into()),
+            ttl_minutes: 15,
+        };
+        let rate = RateLimiter::new();
+        let register_rate = super::RegistrationLimiter::new();
+        let reset_rate = super::RegistrationLimiter::with_policy(
+            10,
+            "password reset rate limit exceeded: 10 requests per hour",
+        );
+
+        let run_http = |raw_request: &str| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req_bytes = raw_request.as_bytes().to_vec();
+            let client = std::thread::spawn(move || {
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                stream.write_all(&req_bytes).unwrap();
+                let mut resp = String::new();
+                stream.read_to_string(&mut resp).unwrap();
+                resp
+            });
+            let (server_stream, _) = listener.accept().unwrap();
+            let ctx = super::Ctx {
+                root: &root,
+                db: &db,
+                vm_cfg: &vm_cfg,
+                net_cfg: &net_cfg,
+                limits: test_limits(),
+                plan: test_plan(),
+                reset_cfg: &reset_cfg,
+                rate: &rate,
+                register_rate: &register_rate,
+                reset_rate: &reset_rate,
+                registry: &registry,
+                jobs: None,
+                admin_token: Some("admin-secret"),
+            };
+            super::serve_connection(server_stream, &ctx).unwrap();
+            client.join().unwrap()
+        };
+
+        // 1. Register user and capture active session cookie.
+        let reg_body = r#"{"email":"recover@example.com","password":"old-password-1234"}"#;
+        let reg_resp = run_http(&format!(
+            "POST /console/register HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{reg_body}",
+            reg_body.len()
+        ));
+        assert!(reg_resp.starts_with("HTTP/1.1 201 Created\r\n"));
+        let session_cookie = reg_resp
+            .lines()
+            .find_map(|line| line.strip_prefix("Set-Cookie: "))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Confirm session works before reset.
+        let me_before = run_http(&format!(
+            "GET /console/me HTTP/1.1\r\nHost: console.example\r\nCookie: {session_cookie}\r\n\r\n"
+        ));
+        assert!(me_before.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // 2. Request recovery for unknown email and known email -> identical 200 body.
+        let unknown_body = r#"{"email":"missing@example.com"}"#;
+        let unknown_resp = run_http(&format!(
+            "POST /console/password-reset/request HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{unknown_body}",
+            unknown_body.len()
+        ));
+        assert!(unknown_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, unknown_json_body) = unknown_resp.split_once("\r\n\r\n").unwrap();
+
+        let known_body = r#"{"email":"recover@example.com"}"#;
+        let known_resp = run_http(&format!(
+            "POST /console/password-reset/request HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{known_body}",
+            known_body.len()
+        ));
+        assert!(known_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, known_json_body) = known_resp.split_once("\r\n\r\n").unwrap();
+        assert_eq!(unknown_json_body, known_json_body);
+
+        // Verify webhook received the token and auth secret.
+        let webhook_req = webhook_thread.join().unwrap();
+        assert_eq!(webhook_req.token.as_deref(), Some("hook-secret"));
+        let webhook_json: serde_json::Value = serde_json::from_slice(&webhook_req.body).unwrap();
+        assert_eq!(webhook_json["email"], "recover@example.com");
+        let webhook_token = webhook_json["token"].as_str().unwrap().to_owned();
+
+        // 3. Confirm reset using the webhook-delivered token.
+        let confirm_body = json!({
+            "token": webhook_token,
+            "password": "new-password-5678",
+        })
+        .to_string();
+        let confirm_resp = run_http(&format!(
+            "POST /console/password-reset/confirm HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{confirm_body}",
+            confirm_body.len()
+        ));
+        assert!(confirm_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // Prior session must be revoked.
+        let me_after = run_http(&format!(
+            "GET /console/me HTTP/1.1\r\nHost: console.example\r\nCookie: {session_cookie}\r\n\r\n"
+        ));
+        assert!(me_after.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        // Reusing the same token must fail.
+        let replay_resp = run_http(&format!(
+            "POST /console/password-reset/confirm HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{confirm_body}",
+            confirm_body.len()
+        ));
+        assert!(replay_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        // Old password fails, new password succeeds.
+        let old_login = r#"{"email":"recover@example.com","password":"old-password-1234"}"#;
+        let old_login_resp = run_http(&format!(
+            "POST /console/login HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{old_login}",
+            old_login.len()
+        ));
+        assert!(old_login_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        let new_login = r#"{"email":"recover@example.com","password":"new-password-5678"}"#;
+        let new_login_resp = run_http(&format!(
+            "POST /console/login HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{new_login}",
+            new_login.len()
+        ));
+        assert!(new_login_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // 4. Admin-issued reset endpoint also mints a valid single-use token.
+        let admin_body = r#"{"email":"recover@example.com"}"#;
+        let admin_resp = run_http(&format!(
+            "POST /v1/admin/password-reset HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer admin-secret\r\nContent-Length: {}\r\n\r\n{admin_body}",
+            admin_body.len()
+        ));
+        assert!(admin_resp.starts_with("HTTP/1.1 201 Created\r\n"));
+        let (_, admin_json_body) = admin_resp.split_once("\r\n\r\n").unwrap();
+        let admin_json: serde_json::Value = serde_json::from_str(admin_json_body).unwrap();
+        let admin_token = admin_json["token"].as_str().unwrap();
+        assert_ne!(admin_token, "");
+
+        let admin_confirm = json!({
+            "token": admin_token,
+            "password": "third-password-9012",
+        })
+        .to_string();
+        let admin_confirm_resp = run_http(&format!(
+            "POST /console/password-reset/confirm HTTP/1.1\r\nHost: console.example\r\nOrigin: https://console.example\r\nContent-Length: {}\r\n\r\n{admin_confirm}",
+            admin_confirm.len()
+        ));
+        assert!(admin_confirm_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -185,6 +185,9 @@ code {
 /* ---------- buttons: full pills, jade only where the action is primary ---------- */
 
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   appearance: none;
   font: inherit;
   font-weight: 500;
@@ -195,12 +198,31 @@ code {
   padding: 6px 16px;
   cursor: pointer;
   white-space: nowrap;
+  text-decoration: none;
   transition:
     transform 180ms var(--ease-soft),
     background-color 180ms var(--ease-soft),
     border-color 180ms var(--ease-soft),
     color 180ms var(--ease-soft),
     box-shadow 180ms var(--ease-soft);
+}
+
+a.btn:link,
+a.btn:visited {
+  color: var(--ink-soft);
+  text-decoration: none;
+}
+
+a.btn:hover {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+a.btn.primary:link,
+a.btn.primary:visited,
+a.btn.primary:hover {
+  color: #ffffff;
+  text-decoration: none;
 }
 
 .btn:hover:not(:disabled) {
@@ -296,6 +318,67 @@ input::placeholder {
   font-size: 13px;
   color: var(--red);
   margin: 0 0 12px;
+}
+
+.form-success {
+  font-size: 13px;
+  color: var(--jade-700);
+  background: var(--jade-50);
+  border: 1px solid var(--jade-100);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  margin: 0 0 12px;
+}
+
+.auth-aux {
+  margin-top: 12px;
+  text-align: center;
+}
+
+.link-btn {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--jade-600);
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.link-btn:hover {
+  color: var(--jade-700);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.link-btn:focus-visible {
+  outline: 2px solid var(--jade-600);
+  outline-offset: 3px;
+}
+
+.reset-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.reset-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 10px;
+}
+
+.reset-divider {
+  border: 0;
+  border-top: 1px solid var(--edge);
+  margin: 18px 0;
 }
 
 /* ---------- layout shell ---------- */
@@ -479,6 +562,24 @@ input::placeholder {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.panel-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.panel-actions:empty {
+  display: none;
 }
 
 .panel-foot {
@@ -746,6 +847,12 @@ tr.commit-row td {
   color: var(--ink-muted);
 }
 
+.badge.plan {
+  background: var(--jade-50);
+  color: var(--jade-700);
+  border: 1px solid var(--jade-100);
+}
+
 /* ---------- tabs (History / Archive): segmented pills ---------- */
 
 .tabs {
@@ -815,6 +922,14 @@ tr.commit-row td {
 
 .meter.full .fill {
   background: var(--red);
+}
+
+.meter.unlimited {
+  background: var(--sunken);
+}
+
+.meter.unlimited .fill {
+  background: transparent;
 }
 
 .usage-line {

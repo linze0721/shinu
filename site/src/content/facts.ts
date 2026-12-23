@@ -181,6 +181,65 @@ export const measurements = [
   },
 ] as const;
 
+/** crates/shinu-store/src/quota.rs:7-14 — default per-project ceilings. */
+export const plans = {
+  heading: "Default limits, transparent tiers.",
+  lede: "Every project starts with published ceilings. Upgrade for higher or unlimited per-project overrides, or run self-hosted with your own limits.",
+  starterLimits: [
+    { label: "Spaces", value: "5" },
+    { label: "Disk", value: "10 GiB (10,240 MiB)" },
+    { label: "Running machines", value: "2 concurrent" },
+    { label: "vCPUs per machine", value: "Up to 16" },
+    { label: "Memory per machine", value: "Up to 32 GiB" },
+    { label: "API rate", value: "120 req / min" },
+  ],
+  tiers: [
+    {
+      name: "Starter",
+      badge: "Default",
+      summary: "Included automatically for every new project so teams can evaluate and build without surprises.",
+      highlights: [
+        "5 spaces and 10 GiB total disk",
+        "2 concurrently running machines (up to 16 vCPUs, 32 GiB RAM)",
+        "120 API requests per minute",
+      ],
+      ctaLabel: "Request Starter access",
+      ctaSubject: "shinu Starter access",
+    },
+    {
+      name: "Team & Scale",
+      badge: "Custom quotas",
+      summary: "Higher ceilings or unlimited per-project overrides for parallel agent fleets and CI workloads.",
+      highlights: [
+        "Custom or unlimited spaces, disk, and running machines",
+        "Higher or unlimited per-minute API rate ceilings",
+        "Direct upgrade and quota onboarding via Sylvonic AI",
+      ],
+      ctaLabel: "Request an upgrade",
+      ctaSubject: "shinu plan upgrade",
+      featured: true,
+    },
+    {
+      name: "Self-hosted",
+      badge: "Your hosts",
+      summary: "Deploy on your own Linux machines with full control over quotas, upgrade links, and account recovery.",
+      highlights: [
+        "Configure global defaults and per-project overrides",
+        "Custom plan label, upgrade URL, and support URL",
+        "Webhook or admin-issued token password recovery",
+      ],
+      ctaLabel: "Talk to us about hosting",
+      ctaSubject: "shinu self-hosted inquiry",
+    },
+  ],
+  support: {
+    heading: "Quota increases & account support",
+    body: "Need higher limits, unlimited project overrides, or help recovering an account? Reach our team directly.",
+    cta: "Contact support",
+    subject: "shinu support request",
+  },
+} as const;
+
 export const start = {
   heading: "This is not open to everyone yet",
   lede: "Tell us what you are building. If it is the kind of thing that breaks machines, we want to hear about it.",

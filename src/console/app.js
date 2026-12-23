@@ -22,6 +22,14 @@
     });
   }
 
+  function safeHref(url) {
+    if (typeof url !== 'string') return null;
+    var trimmed = url.trim();
+    if (!trimmed || /[\s\x00-\x1f]/.test(trimmed)) return null;
+    if (/^(https?:\/\/|mailto:)/i.test(trimmed)) return trimmed;
+    return null;
+  }
+
   function ApiError(message, status) {
     Error.call(this, message);
     this.message = message;
@@ -217,19 +225,54 @@
     var email = $('#email');
     var password = $('#password');
     var hint = $('#password-hint');
+    var successBox = $('#form-success');
     var errBox = $('#form-error');
     var submit = $('#submit-btn');
+    var forgotWrap = $('#forgot-wrap');
+    var forgotBtn = $('#forgot-btn');
+    var modeTabs = $('.mode-tabs');
+    var resetFlow = $('#reset-flow');
+    var backToLoginBtn = $('#back-to-login-btn');
+    var resetReqForm = $('#reset-request-form');
+    var resetEmail = $('#reset-email');
+    var resetReqStatus = $('#reset-request-status');
+    var resetReqErr = $('#reset-request-error');
+    var resetReqBtn = $('#reset-request-btn');
+    var resetConfirmForm = $('#reset-confirm-form');
+    var resetToken = $('#reset-token');
+    var resetPassword = $('#reset-password');
+    var resetConfirmErr = $('#reset-confirm-error');
+    var resetConfirmBtn = $('#reset-confirm-btn');
     var tabs = { login: $('#tab-login'), register: $('#tab-register') };
-    var mode = /register/.test(location.pathname) ? 'register' : 'login';
+    var params = new URLSearchParams(location.search || '');
+    var presetToken = params.get('token') || '';
+    var mode = /reset/.test(location.pathname) || presetToken
+      ? 'reset'
+      : /register/.test(location.pathname)
+      ? 'register'
+      : 'login';
 
     function showError(message) {
       errBox.textContent = message;
       errBox.hidden = false;
+      if (successBox) successBox.hidden = true;
     }
 
-    function setMode(next) {
+    function showSuccess(message) {
+      if (!successBox) return;
+      successBox.textContent = message;
+      successBox.hidden = false;
+      errBox.hidden = true;
+    }
+
+    function setMode(next, keepSuccess) {
       mode = next;
+      var resetting = mode === 'reset';
       var registering = mode === 'register';
+      if (modeTabs) modeTabs.hidden = resetting;
+      form.hidden = resetting;
+      if (resetFlow) resetFlow.hidden = !resetting;
+      if (forgotWrap) forgotWrap.hidden = registering || resetting;
       Object.keys(tabs).forEach(function (key) {
         tabs[key].classList.toggle('active', key === mode);
         tabs[key].setAttribute('aria-selected', String(key === mode));
@@ -238,11 +281,19 @@
       password.autocomplete = registering ? 'new-password' : 'current-password';
       hint.hidden = !registering;
       errBox.hidden = true;
-      document.title = registering ? 'shinu: register' : 'shinu: log in';
+      if (successBox && !keepSuccess) successBox.hidden = true;
+      if (resetReqErr) resetReqErr.hidden = true;
+      if (resetConfirmErr) resetConfirmErr.hidden = true;
+      document.title = resetting
+        ? 'shinu: reset password'
+        : registering
+        ? 'shinu: register'
+        : 'shinu: log in';
       /* Keep the URL in sync so a refresh keeps the mode. The History API
          throws on file:// previews, hence the protocol guard. */
       if (location.protocol.indexOf('http') === 0) {
-        history.replaceState(null, '', registering ? '/register' : '/login');
+        var nextPath = resetting ? '/reset' : registering ? '/register' : '/login';
+        history.replaceState(null, '', nextPath);
       }
     }
 
@@ -252,7 +303,104 @@
     tabs.register.addEventListener('click', function () {
       setMode('register');
     });
+    if (forgotBtn) {
+      forgotBtn.addEventListener('click', function () {
+        if (email.value.trim() && resetEmail && !resetEmail.value.trim()) {
+          resetEmail.value = email.value.trim();
+        }
+        setMode('reset');
+        if (resetEmail) resetEmail.focus();
+      });
+    }
+    if (backToLoginBtn) {
+      backToLoginBtn.addEventListener('click', function () {
+        setMode('login');
+        email.focus();
+      });
+    }
+    if (presetToken && resetToken) {
+      resetToken.value = presetToken;
+    }
     setMode(mode);
+
+    if (resetReqForm) {
+      resetReqForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        resetReqErr.hidden = true;
+        resetReqStatus.hidden = true;
+        var address = resetEmail.value.trim();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) {
+          resetReqErr.textContent = 'Enter a valid email address.';
+          resetReqErr.hidden = false;
+          resetEmail.focus();
+          return;
+        }
+        resetReqBtn.disabled = true;
+        resetReqBtn.textContent = 'Sending…';
+        api('POST', '/console/password-reset/request', { email: address }).then(
+          function (data) {
+            resetReqStatus.textContent =
+              (data && data.message) ||
+              'If an account exists for that email, recovery instructions have been sent.';
+            resetReqStatus.hidden = false;
+            resetReqBtn.disabled = false;
+            resetReqBtn.textContent = 'Send recovery request';
+          },
+          function (err) {
+            resetReqErr.textContent = err.message;
+            resetReqErr.hidden = false;
+            resetReqBtn.disabled = false;
+            resetReqBtn.textContent = 'Send recovery request';
+          }
+        );
+      });
+    }
+
+    if (resetConfirmForm) {
+      resetConfirmForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        resetConfirmErr.hidden = true;
+        var tokenVal = resetToken.value.trim();
+        var secret = resetPassword.value;
+        if (!tokenVal) {
+          resetConfirmErr.textContent = 'Enter your reset token.';
+          resetConfirmErr.hidden = false;
+          resetToken.focus();
+          return;
+        }
+        if (secret.length < 12) {
+          resetConfirmErr.textContent = 'Password must be at least 12 characters.';
+          resetConfirmErr.hidden = false;
+          resetPassword.focus();
+          return;
+        }
+        resetConfirmBtn.disabled = true;
+        resetConfirmBtn.textContent = 'Updating…';
+        api('POST', '/console/password-reset/confirm', {
+          token: tokenVal,
+          password: secret,
+        }).then(
+          function (data) {
+            resetToken.value = '';
+            resetPassword.value = '';
+            resetConfirmBtn.disabled = false;
+            resetConfirmBtn.textContent = 'Update password';
+            setMode('login', true);
+            showSuccess(
+              (data && data.message) ||
+                'Password updated. You can now log in with your new password.'
+            );
+            email.focus();
+          },
+          function (err) {
+            resetConfirmErr.textContent = err.message;
+            resetConfirmErr.hidden = false;
+            resetConfirmBtn.disabled = false;
+            resetConfirmBtn.textContent = 'Update password';
+          }
+        );
+      });
+    }
 
     /* Already signed in → straight to the console. A 401 means "stay";
        a network failure means the daemon is down — say so instead of
@@ -518,12 +666,21 @@
     }
 
     /* One quota row: label, "used / limit" as text (red near the cap), and a
-       hard-edged bar — solid fill, square corners, no animation. */
+       hard-edged bar — solid fill, square corners, no animation. A zero limit
+       means unlimited capacity for this project and renders neutrally. */
     function meterRow(label, used, max, fmt) {
       used = Number(used) || 0;
       max = Number(max) || 0;
-      var pct =
-        max > 0 ? Math.min(100, Math.round((used / max) * 100)) : used > 0 ? 100 : 0;
+      if (max === 0) {
+        return (
+          '<tr><td>' +
+          esc(label) +
+          '</td><td class="mono nobr">' +
+          esc(fmt(used)) +
+          ' / Unlimited</td><td class="quota-bar-cell"><div class="meter unlimited"><div class="fill" style="width:0%"></div></div></td></tr>'
+        );
+      }
+      var pct = Math.min(100, Math.round((used / max) * 100));
       var cls = pct >= 100 ? ' full' : pct >= 80 ? ' warn' : '';
       return (
         '<tr><td>' +
@@ -542,9 +699,50 @@
       );
     }
 
+    function externalLinkAttrs(href) {
+      return /^mailto:/i.test(href) ? '' : ' target="_blank" rel="noopener noreferrer"';
+    }
+
     function renderQuota() {
       var L = state.limits;
       if (!L) return;
+      var plan = L.plan || {};
+      var badge = $('#plan-badge');
+      if (badge) {
+        if (plan.name) {
+          badge.textContent = plan.name;
+          badge.hidden = false;
+        } else {
+          badge.hidden = true;
+        }
+      }
+      var actionsEl = $('#plan-actions');
+      if (actionsEl) {
+        var links = [];
+        var supportHref = safeHref(plan.support_url);
+        var upgradeHref = safeHref(plan.upgrade_url);
+        if (supportHref) {
+          links.push(
+            '<a class="btn small" href="' +
+              esc(supportHref) +
+              '"' +
+              externalLinkAttrs(supportHref) +
+              '>Support</a>'
+          );
+        }
+        if (upgradeHref) {
+          links.push(
+            '<a class="btn small primary" href="' +
+              esc(upgradeHref) +
+              '"' +
+              externalLinkAttrs(upgradeHref) +
+              '>Upgrade</a>'
+          );
+        }
+        actionsEl.innerHTML = links.join('');
+      }
+      var apiRate = Number(L.api_per_min) || 0;
+      var apiRateText = apiRate === 0 ? 'Unlimited' : String(apiRate) + ' / min';
       $('#meters').innerHTML =
         '<table class="data-table quota-table"><thead><tr><th>Resource</th>' +
         '<th>Used / limit</th><th>Usage</th></tr></thead><tbody>' +
@@ -552,8 +750,8 @@
         meterRow('Disk', L.used.disk_mib, L.max_disk_mib, fmtMib) +
         meterRow('Running VMs', L.used.running, L.max_running, String) +
         '<tr><td>API rate</td><td class="mono nobr quota-num">' +
-        esc(String(L.api_per_min)) +
-        ' / min</td><td></td></tr>' +
+        esc(apiRateText) +
+        '</td><td></td></tr>' +
         '</tbody></table>';
       var U = state.usage;
       if (U) {

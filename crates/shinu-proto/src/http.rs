@@ -313,15 +313,28 @@ fn json_io_error(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-pub fn respond(writer: &mut impl Write, status: u16, body: &serde_json::Value) -> io::Result<()> {
+pub fn respond_with_headers(
+    writer: &mut impl Write,
+    status: u16,
+    body: &serde_json::Value,
+    headers: &[(&str, &str)],
+) -> io::Result<()> {
     let body = serde_json::to_vec(body).map_err(json_io_error)?;
     write!(
         writer,
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         reason_phrase(status),
         body.len()
     )?;
+    for (name, value) in headers {
+        write!(writer, "{name}: {value}\r\n")?;
+    }
+    write!(writer, "Connection: close\r\n\r\n")?;
     writer.write_all(&body)
+}
+
+pub fn respond(writer: &mut impl Write, status: u16, body: &serde_json::Value) -> io::Result<()> {
+    respond_with_headers(writer, status, body, &[])
 }
 
 pub fn respond_html(writer: &mut impl Write, status: u16, body: &str) -> io::Result<()> {
@@ -776,5 +789,24 @@ mod http_tests {
     fn reason_phrase_covers_quota_and_csrf_statuses() {
         assert_eq!(reason_phrase(403), "Forbidden");
         assert_eq!(reason_phrase(429), "Too Many Requests");
+    }
+
+    #[test]
+    fn respond_with_headers_emits_retry_after_on_429() {
+        let mut output = Vec::new();
+        respond_with_headers(
+            &mut output,
+            429,
+            &json!({ "error": "rate limit exceeded", "code": "rate_limit_exceeded" }),
+            &[("Retry-After", "42")],
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+        assert!(text.contains("Retry-After: 42\r\n"));
+        assert!(text.contains("Connection: close\r\n\r\n"));
+        let (_, body) = text.split_once("\r\n\r\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["code"], "rate_limit_exceeded");
     }
 }

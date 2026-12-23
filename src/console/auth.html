@@ -46,9 +46,48 @@ if (location.protocol === 'file:') {
           <input type="password" id="password" autocomplete="current-password" required>
         </label>
         <p class="form-hint" id="password-hint" hidden>At least 12 characters.</p>
+        <p class="form-success" id="form-success" role="status" hidden></p>
         <p class="form-error" id="form-error" role="alert" hidden></p>
         <button type="submit" class="btn primary block" id="submit-btn">Log in</button>
+        <div class="auth-aux" id="forgot-wrap">
+          <button type="button" class="link-btn" id="forgot-btn">Forgot password?</button>
+        </div>
       </form>
+
+      <div id="reset-flow" hidden>
+        <div class="reset-head">
+          <h2>Reset password</h2>
+          <button type="button" class="link-btn" id="back-to-login-btn">Back to log in</button>
+        </div>
+
+        <form id="reset-request-form" novalidate>
+          <p class="reset-section-title">1. Request a reset token</p>
+          <label class="field">
+            <span>Email</span>
+            <input type="email" id="reset-email" autocomplete="email" required>
+          </label>
+          <p class="form-success" id="reset-request-status" role="status" hidden></p>
+          <p class="form-error" id="reset-request-error" role="alert" hidden></p>
+          <button type="submit" class="btn block" id="reset-request-btn">Send recovery request</button>
+        </form>
+
+        <hr class="reset-divider">
+
+        <form id="reset-confirm-form" novalidate>
+          <p class="reset-section-title">2. Set a new password with your token</p>
+          <label class="field">
+            <span>Reset token</span>
+            <input type="text" id="reset-token" autocomplete="off" spellcheck="false" required>
+          </label>
+          <label class="field">
+            <span>New password</span>
+            <input type="password" id="reset-password" autocomplete="new-password" required>
+          </label>
+          <p class="form-hint">At least 12 characters. Active sessions will be signed out.</p>
+          <p class="form-error" id="reset-confirm-error" role="alert" hidden></p>
+          <button type="submit" class="btn primary block" id="reset-confirm-btn">Update password</button>
+        </form>
+      </div>
     </div>
   </div>
 </main>

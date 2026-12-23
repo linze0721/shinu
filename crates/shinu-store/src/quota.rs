@@ -12,7 +12,65 @@ const DEFAULT_API_PER_MIN: u32 = 120;
 // defaults while keeping one tenant from exhausting a host by accident.
 const DEFAULT_MAX_VCPUS: u32 = 16;
 const DEFAULT_MAX_MEM_MIB: u32 = 32 * 1024;
+const DEFAULT_PLAN_NAME: &str = "Starter";
 const WINDOW: Duration = Duration::from_mins(1);
+
+/// Deployment-level plan label and optional upgrade/support destinations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanConfig {
+    pub name: String,
+    pub upgrade_url: Option<String>,
+    pub support_url: Option<String>,
+}
+
+impl Default for PlanConfig {
+    fn default() -> Self {
+        Self {
+            name: DEFAULT_PLAN_NAME.to_owned(),
+            upgrade_url: None,
+            support_url: None,
+        }
+    }
+}
+
+fn sanitize_destination_url(raw: Option<String>) -> Option<String> {
+    let trimmed = raw?.trim().to_owned();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+impl PlanConfig {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let name = lookup("SHINU_PLAN_NAME")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_PLAN_NAME.to_owned());
+        Self {
+            name,
+            upgrade_url: sanitize_destination_url(lookup("SHINU_UPGRADE_URL")),
+            support_url: sanitize_destination_url(lookup("SHINU_SUPPORT_URL")),
+        }
+    }
+}
 
 /// Daemon-wide storage policy, validated once before accepting requests.
 #[derive(Debug, Clone, Copy, Default)]
@@ -165,6 +223,13 @@ where
         .unwrap_or(default)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitExceeded {
+    pub limit: u32,
+    pub retry_after_secs: u64,
+    pub message: String,
+}
+
 pub struct RateLimiter {
     requests: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
@@ -177,10 +242,30 @@ impl RateLimiter {
     }
 
     pub fn check(&self, project: &str, per_min: u32) -> Result<()> {
-        self.check_at(project, per_min, Instant::now())
+        self.check_with_retry(project, per_min)
+            .map_err(|exceeded| Error::Quota(exceeded.message))
     }
 
+    pub fn check_with_retry(
+        &self,
+        project: &str,
+        per_min: u32,
+    ) -> std::result::Result<(), RateLimitExceeded> {
+        self.check_at_with_retry(project, per_min, Instant::now())
+    }
+
+    #[cfg(test)]
     fn check_at(&self, project: &str, per_min: u32, now: Instant) -> Result<()> {
+        self.check_at_with_retry(project, per_min, now)
+            .map_err(|exceeded| Error::Quota(exceeded.message))
+    }
+
+    fn check_at_with_retry(
+        &self,
+        project: &str,
+        per_min: u32,
+        now: Instant,
+    ) -> std::result::Result<(), RateLimitExceeded> {
         if per_min == 0 {
             return Ok(());
         }
@@ -202,9 +287,16 @@ impl RateLimiter {
 
         let timestamps = requests.entry(project.to_owned()).or_default();
         if timestamps.len() >= per_min as usize {
-            return Err(Error::Quota(format!(
-                "rate limit exceeded: {per_min} requests per minute"
-            )));
+            let oldest = timestamps.front().copied().unwrap_or(now);
+            let elapsed = now.saturating_duration_since(oldest);
+            let remaining = WINDOW.saturating_sub(elapsed);
+            let retry_after_secs =
+                (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1);
+            return Err(RateLimitExceeded {
+                limit: per_min,
+                retry_after_secs,
+                message: format!("rate limit exceeded: {per_min} requests per minute"),
+            });
         }
 
         timestamps.push_back(now);
@@ -221,7 +313,7 @@ impl Default for RateLimiter {
 pub fn check_space_limit(current_spaces: u32, limits: &Limits) -> Result<()> {
     if limits.max_spaces != 0 && current_spaces >= limits.max_spaces {
         return Err(Error::Quota(format!(
-            "space limit reached ({current_spaces}/{}); delete a space or upgrade",
+            "space limit reached ({current_spaces}/{}); delete a space to free capacity",
             limits.max_spaces
         )));
     }
@@ -265,7 +357,7 @@ pub fn check_disk_limit(current_mib: u64, adding_mib: u64, limits: &Limits) -> R
 pub fn check_running_limit(current_running: u32, limits: &Limits) -> Result<()> {
     if limits.max_running != 0 && current_running >= limits.max_running {
         return Err(Error::Quota(format!(
-            "running VM limit reached ({current_running}/{}); stop a VM or upgrade",
+            "running VM limit reached ({current_running}/{}); stop a VM to free capacity",
             limits.max_running
         )));
     }
@@ -489,6 +581,81 @@ mod quota_tests {
             .unwrap_or_else(|error| error.into_inner());
         assert!(!requests.contains_key("stale"));
         assert_eq!(requests.get("active").map(|times| times.len()), Some(1));
+    }
+
+    #[test]
+    fn rate_limiter_reports_retry_after_seconds_rounded_up() {
+        let limiter = RateLimiter::new();
+        let first = Instant::now();
+        assert!(limiter.check_at_with_retry("demo", 1, first).is_ok());
+
+        let err = limiter
+            .check_at_with_retry("demo", 1, first + Duration::from_millis(10_200))
+            .unwrap_err();
+        assert_eq!(err.limit, 1);
+        assert_eq!(err.retry_after_secs, 50);
+
+        let err_tail = limiter
+            .check_at_with_retry("demo", 1, first + Duration::from_millis(59_900))
+            .unwrap_err();
+        assert_eq!(err_tail.retry_after_secs, 1);
+    }
+
+    #[test]
+    fn plan_config_defaults_and_sanitizes_urls() {
+        let default_plan = PlanConfig::from_lookup(|_| None);
+        assert_eq!(default_plan.name, "Starter");
+        assert_eq!(default_plan.upgrade_url, None);
+        assert_eq!(default_plan.support_url, None);
+
+        let configured = PlanConfig::from_lookup(|key| {
+            Some(
+                match key {
+                    "SHINU_PLAN_NAME" => "  Team  ",
+                    "SHINU_UPGRADE_URL" => "https://billing.example.com/upgrade",
+                    "SHINU_SUPPORT_URL" => "mailto:support@example.com",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+        assert_eq!(configured.name, "Team");
+        assert_eq!(
+            configured.upgrade_url.as_deref(),
+            Some("https://billing.example.com/upgrade")
+        );
+        assert_eq!(
+            configured.support_url.as_deref(),
+            Some("mailto:support@example.com")
+        );
+
+        let unsafe_urls = PlanConfig::from_lookup(|key| {
+            Some(
+                match key {
+                    "SHINU_PLAN_NAME" => "   ",
+                    "SHINU_UPGRADE_URL" => "javascript:alert(1)",
+                    "SHINU_SUPPORT_URL" => "https://example.com\r\nX-Bad: 1",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        });
+        assert_eq!(unsafe_urls.name, "Starter");
+        assert_eq!(unsafe_urls.upgrade_url, None);
+        assert_eq!(unsafe_urls.support_url, None);
+    }
+
+    #[test]
+    fn space_and_running_limits_omit_dead_end_upgrade_copy() {
+        let limits = Limits {
+            max_spaces: 5,
+            max_running: 2,
+            ..Limits::from_lookup(|_| None)
+        };
+        let space_err = check_space_limit(5, &limits).unwrap_err().to_string();
+        assert!(!space_err.contains("upgrade"));
+        let running_err = check_running_limit(2, &limits).unwrap_err().to_string();
+        assert!(!running_err.contains("upgrade"));
     }
 }
 

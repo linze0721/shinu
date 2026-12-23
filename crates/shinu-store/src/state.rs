@@ -250,6 +250,12 @@ const SCHEMA: &str = r#"
         created_at TEXT NOT NULL,
         expires_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS password_resets (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS spaces_project_name ON spaces(project, name);
     CREATE INDEX IF NOT EXISTS ckpts_project ON ckpts(project);
     CREATE INDEX IF NOT EXISTS ckpts_space ON ckpts(space);
@@ -259,6 +265,7 @@ const SCHEMA: &str = r#"
     CREATE INDEX IF NOT EXISTS jobs_project_state ON jobs(project, state);
     CREATE INDEX IF NOT EXISTS usage_events_project_at ON usage_events(project, "at");
     CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS password_resets_user ON password_resets(user_id);
     CREATE INDEX IF NOT EXISTS memberships_project ON memberships(project);
 "#;
 
@@ -1371,6 +1378,68 @@ pub fn delete_session(conn: &Connection, token_hash: &str) -> Result<()> {
 pub fn purge_expired_sessions(conn: &Connection) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
     Ok(conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?)
+}
+
+pub fn create_password_reset(
+    conn: &Connection,
+    token_hash: &str,
+    user_id: &str,
+    ttl_minutes: i64,
+) -> Result<DateTime<Utc>> {
+    let created_at = Utc::now();
+    let expires_at = created_at + chrono::Duration::minutes(ttl_minutes);
+    conn.execute(
+        "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            token_hash,
+            user_id,
+            created_at.to_rfc3339(),
+            expires_at.to_rfc3339()
+        ],
+    )?;
+    Ok(expires_at)
+}
+
+/// Atomically consumes a valid single-use reset token, updates the user's
+/// password hash, removes all pending reset tokens for that user, and revokes
+/// all active browser sessions for that user.
+pub fn consume_password_reset(
+    conn: &Connection,
+    token_hash: &str,
+    new_password_hash: &str,
+) -> Result<bool> {
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.unchecked_transaction()?;
+    let user_id: Option<String> = tx
+        .query_row(
+            "SELECT user_id FROM password_resets WHERE token_hash = ?1 AND expires_at > ?2 LIMIT 1",
+            params![token_hash, now],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(user_id) = user_id else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    tx.execute(
+        "DELETE FROM password_resets WHERE user_id = ?1",
+        params![user_id],
+    )?;
+    let updated = tx.execute(
+        "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+        params![new_password_hash, user_id],
+    )?;
+    tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+    tx.commit()?;
+    Ok(updated > 0)
+}
+
+pub fn purge_expired_password_resets(conn: &Connection) -> Result<usize> {
+    let now = Utc::now().to_rfc3339();
+    Ok(conn.execute(
+        "DELETE FROM password_resets WHERE expires_at <= ?1",
+        params![now],
+    )?)
 }
 
 pub fn record_usage(
@@ -2649,5 +2718,42 @@ mod db_tests {
         clear_project_limits(&conn, "alpha").unwrap();
         assert!(project_limit_overrides(&conn, "alpha").unwrap().is_none());
         assert!(project_limits(&conn, "alpha").unwrap().is_none());
+    }
+
+    #[test]
+    fn password_reset_is_single_use_and_revokes_sessions() {
+        let conn = db();
+        let (user_id, _project) = create_user(&conn, "user@example.com", "old-hash").unwrap();
+        create_session(&conn, "sess-hash-1", &user_id, 7).unwrap();
+        create_session(&conn, "sess-hash-2", &user_id, 7).unwrap();
+        assert_eq!(
+            lookup_session(&conn, "sess-hash-1").unwrap(),
+            Some(user_id.clone())
+        );
+
+        let expires_at = create_password_reset(&conn, "reset-hash-1", &user_id, 15).unwrap();
+        assert!(expires_at > Utc::now());
+
+        // Consuming once succeeds, updates password hash, and revokes all sessions.
+        assert!(consume_password_reset(&conn, "reset-hash-1", "new-hash").unwrap());
+        let (_, stored_hash) = find_user_by_email(&conn, "user@example.com")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_hash, "new-hash");
+        assert!(lookup_session(&conn, "sess-hash-1").unwrap().is_none());
+        assert!(lookup_session(&conn, "sess-hash-2").unwrap().is_none());
+
+        // Reusing the same token fails.
+        assert!(!consume_password_reset(&conn, "reset-hash-1", "another-hash").unwrap());
+
+        // Expired tokens are rejected and purged.
+        let past = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        conn.execute(
+            "INSERT INTO password_resets (token_hash, user_id, created_at, expires_at) VALUES ('expired-hash', ?1, ?2, ?2)",
+            params![user_id, past],
+        )
+        .unwrap();
+        assert!(!consume_password_reset(&conn, "expired-hash", "third-hash").unwrap());
+        assert_eq!(purge_expired_password_resets(&conn).unwrap(), 1);
     }
 }

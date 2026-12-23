@@ -1,0 +1,109 @@
+---
+import { Icon } from "astro-icon/components";
+import { brand, plans } from "../content/facts";
+---
+
+<section id="plans" class="shell scroll-mt-20 py-20 md:py-24" aria-labelledby="plans-heading">
+  <div class="rule-t pt-14 md:pt-16">
+    <header class="reveal max-w-[64ch]">
+      <h2
+        id="plans-heading"
+        class="text-3xl font-medium tracking-tight text-ink md:text-5xl"
+      >
+        {plans.heading}
+      </h2>
+      <p class="mt-5 leading-relaxed text-ink-soft">
+        {plans.lede}
+      </p>
+    </header>
+
+    <div class="reveal mt-10 rounded-2xl border border-edge bg-surface p-6 md:p-8">
+      <div class="flex flex-wrap items-baseline justify-between gap-4">
+        <p class="font-mono text-xs uppercase tracking-wider text-jade-700">
+          Default Starter project limits
+        </p>
+        <p class="text-xs text-ink-muted">
+          Applied to every project unless overridden
+        </p>
+      </div>
+      <dl class="mt-6 grid grid-cols-2 gap-x-8 gap-y-5 sm:grid-cols-3 lg:grid-cols-6">
+        {
+          plans.starterLimits.map((item) => (
+            <div>
+              <dt class="text-xs text-ink-muted">{item.label}</dt>
+              <dd class="mt-1 font-mono text-base font-medium tabular-nums text-ink">
+                {item.value}
+              </dd>
+            </div>
+          ))
+        }
+      </dl>
+    </div>
+
+    <div class="mt-8 grid grid-cols-1 gap-6 lg:grid-cols-3">
+      {
+        plans.tiers.map((tier) => (
+          <div
+            class:list={[
+              "reveal flex flex-col justify-between rounded-2xl border p-6 md:p-7",
+              "featured" in tier && tier.featured
+                ? "border-jade-600/40 bg-jade-50/40"
+                : "border-edge bg-surface",
+            ]}
+          >
+            <div>
+              <div class="flex items-center justify-between gap-3">
+                <h3 class="text-xl font-medium tracking-tight text-ink">
+                  {tier.name}
+                </h3>
+                <span class="rounded-full border border-jade-600/20 bg-jade-50 px-3 py-0.5 font-mono text-[11px] text-jade-700">
+                  {tier.badge}
+                </span>
+              </div>
+              <p class="mt-3 text-sm leading-relaxed text-ink-soft">
+                {tier.summary}
+              </p>
+              <ul class="mt-5 space-y-2.5 text-sm text-ink-soft">
+                {tier.highlights.map((point) => (
+                  <li class="flex items-start gap-2.5">
+                    <span class="mt-1.5 size-1.5 shrink-0 rounded-full bg-jade-600" />
+                    <span>{point}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div class="mt-7 pt-5 rule-t">
+              <a
+                href={`mailto:${brand.contact}?subject=${encodeURIComponent(tier.ctaSubject)}`}
+                class:list={[
+                  "press inline-flex items-center gap-2 rounded-full px-5 py-2.5 text-sm font-medium transition-colors",
+                  "featured" in tier && tier.featured
+                    ? "bg-jade-600 text-white hover:bg-jade-700"
+                    : "border border-edge text-ink hover:border-jade-600 hover:text-jade-700",
+                ]}
+              >
+                {tier.ctaLabel}
+                <Icon name="ph:arrow-right" class="size-4" />
+              </a>
+            </div>
+          </div>
+        ))
+      }
+    </div>
+
+    <div class="reveal mt-8 flex flex-col justify-between gap-4 rounded-2xl border border-edge bg-surface p-6 md:flex-row md:items-center md:p-7">
+      <div>
+        <h3 class="text-base font-medium text-ink">{plans.support.heading}</h3>
+        <p class="mt-1 text-sm text-ink-soft">{plans.support.body}</p>
+      </div>
+      <a
+        href={`mailto:${brand.contact}?subject=${encodeURIComponent(plans.support.subject)}`}
+        class="press inline-flex shrink-0 items-center gap-2 rounded-full border border-edge px-5 py-2.5 text-sm font-medium text-ink transition-colors hover:border-jade-600 hover:text-jade-700"
+      >
+        <Icon name="ph:envelope-simple" class="size-4 text-jade-600" />
+        {plans.support.cta} ({brand.contact})
+      </a>
+    </div>
+  </div>
+</section>

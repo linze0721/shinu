@@ -1,5 +1,5 @@
 ---
-import { Icon } from "astro-icon/components";
+import DecorativeIcon from "./DecorativeIcon.astro";
 import { brand, start } from "../content/facts";
 ---
 
@@ -25,7 +25,7 @@ import { brand, start } from "../content/facts";
         class="press inline-flex items-center gap-3 rounded-full bg-jade-600 px-8 py-4 text-lg font-medium text-white shadow-[0_1px_2px_rgba(25,29,35,0.04)] transition-colors hover:bg-jade-700"
       >
         {start.cta}
-        <Icon name="ph:arrow-right" class="size-5" />
+        <DecorativeIcon name="ph:arrow-right" class="size-5" />
       </a>
       <p class="machine mt-6">{start.aside}</p>
     </div>

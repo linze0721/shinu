@@ -1,5 +1,5 @@
 ---
-import { Icon } from "astro-icon/components";
+import DecorativeIcon from "./DecorativeIcon.astro";
 import { brand, repo } from "../content/facts";
 
 const year = new Date().getFullYear();
@@ -47,7 +47,7 @@ const link =
             repo && (
               <li>
                 <a href={repo} class={link} rel="noopener noreferrer">
-                  <Icon name="ph:git-branch" class="size-4 transition-colors group-hover:text-jade-600" />
+                  <DecorativeIcon name="ph:git-branch" class="size-4 transition-colors group-hover:text-jade-600" />
                   Source
                 </a>
               </li>
@@ -55,7 +55,7 @@ const link =
           }
           <li>
             <a href={`mailto:${brand.contact}`} class={link}>
-              <Icon name="ph:envelope-simple" class="size-4 transition-colors group-hover:text-jade-600" />
+              <DecorativeIcon name="ph:envelope-simple" class="size-4 transition-colors group-hover:text-jade-600" />
               {brand.contact}
             </a>
           </li>

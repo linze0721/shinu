@@ -1,5 +1,5 @@
 ---
-import { Icon } from "astro-icon/components";
+import DecorativeIcon from "./DecorativeIcon.astro";
 import { brand, hero, repo } from "../content/facts";
 
 const ctaPrimary =
@@ -30,17 +30,17 @@ const ctaSecondary =
       <div class="hero-in mt-8 flex flex-wrap items-center gap-4 [&_a]:whitespace-nowrap">
         <a href={`mailto:${brand.contact}`} class={ctaPrimary}>
           {hero.ctaPrimary}
-          <Icon name="ph:arrow-right" class="size-4" />
+          <DecorativeIcon name="ph:arrow-right" class="size-4" />
         </a>
         {
           repo ? (
             <a href={repo} target="_blank" rel="noopener noreferrer" class={ctaSecondary}>
-              <Icon name="ph:git-branch" class="size-4" />
+              <DecorativeIcon name="ph:git-branch" class="size-4" />
               View source
             </a>
           ) : (
             <a href="#primitives" class={ctaSecondary}>
-              <Icon name="ph:arrow-down" class="size-4" />
+              <DecorativeIcon name="ph:arrow-down" class="size-4" />
               {hero.ctaSecondary}
             </a>
           )

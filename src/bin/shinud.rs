@@ -8017,7 +8017,7 @@ mod tests {
     use std::collections::HashMap;
     use std::io::{Read as IoRead, Write as IoWrite};
     use std::net::{TcpListener, TcpStream};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
@@ -10816,10 +10816,16 @@ esac
         };
         store_state(root, &state);
         let fake_firecracker = root.join("firecracker");
-        symlink("/usr/bin/yes", &fake_firecracker).expect("link fake firecracker");
+        std::fs::write(
+            &fake_firecracker,
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\nread -r _\n",
+        )
+        .expect("write fake firecracker");
+        std::fs::set_permissions(&fake_firecracker, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake firecracker");
         let child = Command::new(&fake_firecracker)
             .arg(&config)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

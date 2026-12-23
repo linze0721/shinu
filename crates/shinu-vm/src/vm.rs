@@ -758,18 +758,133 @@ pub fn prepare(dir: &Path, uid: u32, gid: u32) -> Result<String> {
 /// time rather than in the base, so no two spaces trust the same key.
 pub fn authorize(image: &Path, public_key: &str, mnt: &Path) -> Result<()> {
     shinu_image::mount_image(image, mnt)?;
-    let result = (|| -> Result<()> {
-        let ssh = mnt.join("root/.ssh");
-        std::fs::create_dir_all(&ssh)?;
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700))?;
-        let authorized = ssh.join("authorized_keys");
-        std::fs::write(&authorized, public_key)?;
-        std::fs::set_permissions(&authorized, std::fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    })();
-    shinu_image::umount(mnt)?;
+    let result = authorize_mounted(mnt, public_key);
+    let umount = shinu_image::umount(mnt);
     let _ = std::fs::remove_dir(mnt);
-    result
+    result?;
+    umount
+}
+
+fn authorize_mounted(mnt: &Path, public_key: &str) -> Result<()> {
+    use std::ffi::{CStr, c_char};
+
+    unsafe extern "C" {
+        fn openat(dirfd: i32, path: *const c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> i32;
+        fn fchmod(fd: i32, mode: u32) -> i32;
+    }
+
+    const O_RDONLY: i32 = 0;
+    const O_WRONLY: i32 = 1;
+    const O_CREAT: i32 = 0o100;
+    const O_NONBLOCK: i32 = 0o4000;
+    const O_CLOEXEC: i32 = 0o2_000_000;
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_DIRECTORY: i32 = 0o40_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: i32 = 0o200_000;
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+
+    const ENOENT: i32 = 2;
+    const ENXIO: i32 = 6;
+    const EEXIST: i32 = 17;
+    const ENOTDIR: i32 = 20;
+    const EISDIR: i32 = 21;
+    const ELOOP: i32 = 40;
+
+    let open_or_create_dir_at =
+        |parent_fd: i32, name: &CStr, mode: u32, label: &str| -> Result<OwnedFd> {
+            let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+            for attempt in 0..2 {
+                // SAFETY: `parent_fd` is a live directory descriptor and `name` is a
+                // NUL-terminated single path component.
+                let fd = unsafe { openat(parent_fd, name.as_ptr(), flags) };
+                if fd >= 0 {
+                    // SAFETY: `openat` returned a newly allocated owned descriptor.
+                    return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(ENOENT) if attempt == 0 => {
+                        // SAFETY: `parent_fd` is a live directory descriptor and `name` is a
+                        // NUL-terminated single path component.
+                        if unsafe { mkdirat(parent_fd, name.as_ptr(), mode) } < 0 {
+                            let mkdir_err = std::io::Error::last_os_error();
+                            if mkdir_err.raw_os_error() != Some(EEXIST) {
+                                return Err(mkdir_err.into());
+                            }
+                        }
+                    }
+                    Some(ELOOP) => {
+                        return Err(Error::Invalid(format!(
+                            "guest {label} must not be a symlink"
+                        )));
+                    }
+                    Some(ENOTDIR) => {
+                        return Err(Error::Invalid(format!("guest {label} must be a directory")));
+                    }
+                    _ => return Err(error.into()),
+                }
+            }
+            Err(Error::Invalid(format!(
+                "guest {label} could not be opened as a directory"
+            )))
+        };
+
+    let mnt_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_CLOEXEC)
+        .open(mnt)?;
+    let root_fd = open_or_create_dir_at(mnt_dir.as_raw_fd(), c"root", 0o755, "/root")?;
+    let ssh_fd = open_or_create_dir_at(root_fd.as_raw_fd(), c".ssh", 0o700, "/root/.ssh")?;
+
+    // SAFETY: `ssh_fd` is a live owned directory descriptor confined inside `mnt`.
+    if unsafe { fchmod(ssh_fd.as_raw_fd(), 0o700) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+
+    // Open without O_TRUNC so non-regular files cannot be truncated before the
+    // file-type check, and with O_NONBLOCK so a FIFO cannot hang the daemon.
+    let key_flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    // SAFETY: `ssh_fd` is a live directory descriptor, the path is NUL-terminated,
+    // and `0o600_u32` matches `mode_t` for `O_CREAT`.
+    let key_fd = unsafe {
+        openat(
+            ssh_fd.as_raw_fd(),
+            c"authorized_keys".as_ptr(),
+            key_flags,
+            0o600_u32,
+        )
+    };
+    if key_fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(ELOOP) => Err(Error::Invalid(
+                "guest /root/.ssh/authorized_keys must not be a symlink".to_owned(),
+            )),
+            Some(EISDIR | ENXIO) => Err(Error::Invalid(
+                "guest /root/.ssh/authorized_keys must be a regular file".to_owned(),
+            )),
+            _ => Err(error.into()),
+        };
+    }
+
+    // SAFETY: `openat` returned a newly allocated owned descriptor.
+    let mut authorized = unsafe { std::fs::File::from_raw_fd(key_fd) };
+    if !authorized.metadata()?.file_type().is_file() {
+        return Err(Error::Invalid(
+            "guest /root/.ssh/authorized_keys must be a regular file".to_owned(),
+        ));
+    }
+    authorized.set_len(0)?;
+    authorized.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    authorized.write_all(public_key.as_bytes())?;
+    Ok(())
 }
 
 fn read_pid(dir: &Path) -> Option<u32> {
@@ -3258,5 +3373,223 @@ mod restore_transaction_tests {
                 < observed.iter().position(|step| *step == Expose).unwrap()
         );
         assert_eq!(&observed[observed.len() - 2..], [Expose, ApplicationReady]);
+    }
+}
+
+#[cfg(test)]
+mod authorize_mounted_tests {
+    use super::authorize_mounted;
+    use shinu_core::Error;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use uuid::Uuid;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("shinu-auth-{prefix}-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mkfifo(path: &Path) {
+        unsafe extern "C" {
+            fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path string.
+        assert_eq!(
+            unsafe { mkfifo(cpath.as_ptr(), 0o600) },
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[test]
+    fn creates_root_ssh_and_authorized_keys_with_expected_modes() {
+        let mnt = TempDir::new("create");
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n";
+
+        authorize_mounted(mnt.path(), key).expect("authorize should succeed");
+
+        let ssh_dir = mnt.path().join("root/.ssh");
+        let authorized = ssh_dir.join("authorized_keys");
+        assert_eq!(
+            std::fs::symlink_metadata(&ssh_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&authorized)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&authorized).unwrap(), key);
+    }
+
+    #[test]
+    fn updates_existing_regular_authorized_keys_and_tightens_modes() {
+        let mnt = TempDir::new("update");
+        let ssh_dir = mnt.path().join("root/.ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let authorized = ssh_dir.join("authorized_keys");
+        std::fs::write(&authorized, "ssh-ed25519 AAAAoldkey old@host\n").unwrap();
+        std::fs::set_permissions(&authorized, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let new_key = "ssh-ed25519 AAAAnewkey new@host\n";
+        authorize_mounted(mnt.path(), new_key).expect("authorize update should succeed");
+
+        assert_eq!(
+            std::fs::symlink_metadata(&ssh_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&authorized)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&authorized).unwrap(), new_key);
+    }
+
+    #[test]
+    fn rejects_symlink_at_root_without_touching_external_target() {
+        let mnt = TempDir::new("root-link");
+        let outside = TempDir::new("root-outside");
+        symlink(outside.path(), mnt.path().join("root")).unwrap();
+
+        let err = authorize_mounted(mnt.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        assert!(!outside.path().join(".ssh").exists());
+
+        let dangling_mnt = TempDir::new("root-dangling");
+        let dangling_target = outside.path().join("nonexistent-root");
+        symlink(&dangling_target, dangling_mnt.path().join("root")).unwrap();
+
+        let err = authorize_mounted(dangling_mnt.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        assert!(!dangling_target.exists());
+    }
+
+    #[test]
+    fn rejects_symlink_at_ssh_dir_without_touching_external_target() {
+        let mnt = TempDir::new("ssh-link");
+        let outside = TempDir::new("ssh-outside");
+        std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(mnt.path().join("root")).unwrap();
+        symlink(outside.path(), mnt.path().join("root/.ssh")).unwrap();
+
+        let err = authorize_mounted(mnt.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::symlink_metadata(outside.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(!outside.path().join("authorized_keys").exists());
+
+        let dangling_mnt = TempDir::new("ssh-dangling");
+        std::fs::create_dir(dangling_mnt.path().join("root")).unwrap();
+        let dangling_target = outside.path().join("nonexistent-ssh");
+        symlink(&dangling_target, dangling_mnt.path().join("root/.ssh")).unwrap();
+
+        let err = authorize_mounted(dangling_mnt.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        assert!(!dangling_target.exists());
+    }
+
+    #[test]
+    fn rejects_symlink_at_authorized_keys_without_modifying_canary() {
+        let mnt = TempDir::new("key-link");
+        let outside = TempDir::new("key-outside");
+        let canary = outside.path().join("canary");
+        std::fs::write(&canary, "untouched-canary\n").unwrap();
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let ssh_dir = mnt.path().join("root/.ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        symlink(&canary, ssh_dir.join("authorized_keys")).unwrap();
+
+        let err = authorize_mounted(mnt.path(), "ssh-ed25519 AAAAattacker\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&canary).unwrap(),
+            "untouched-canary\n"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&canary)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let dangling_mnt = TempDir::new("key-dangling");
+        let dangling_ssh = dangling_mnt.path().join("root/.ssh");
+        std::fs::create_dir_all(&dangling_ssh).unwrap();
+        let dangling_target = outside.path().join("nonexistent-canary");
+        symlink(&dangling_target, dangling_ssh.join("authorized_keys")).unwrap();
+
+        let err = authorize_mounted(dangling_mnt.path(), "ssh-ed25519 AAAAattacker\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+        assert!(!dangling_target.exists());
+    }
+
+    #[test]
+    fn rejects_non_directory_and_non_regular_entries() {
+        let root_file = TempDir::new("root-file");
+        std::fs::write(root_file.path().join("root"), "not a dir").unwrap();
+        let err = authorize_mounted(root_file.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+
+        let ssh_file = TempDir::new("ssh-file");
+        std::fs::create_dir(ssh_file.path().join("root")).unwrap();
+        std::fs::write(ssh_file.path().join("root/.ssh"), "not a dir").unwrap();
+        let err = authorize_mounted(ssh_file.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+
+        let key_dir = TempDir::new("key-dir");
+        std::fs::create_dir_all(key_dir.path().join("root/.ssh/authorized_keys")).unwrap();
+        let err = authorize_mounted(key_dir.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
+
+        let key_fifo = TempDir::new("key-fifo");
+        let fifo_ssh = key_fifo.path().join("root/.ssh");
+        std::fs::create_dir_all(&fifo_ssh).unwrap();
+        mkfifo(&fifo_ssh.join("authorized_keys"));
+        let err = authorize_mounted(key_fifo.path(), "ssh-ed25519 AAAAkey\n").unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "unexpected error: {err}");
     }
 }

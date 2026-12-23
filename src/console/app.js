@@ -321,6 +321,8 @@
       log: null,
       reflog: null,
       historyError: null,
+      revokingPrefix: null,
+      revokingPending: false,
     };
     var spacesCacheKey = '';
     var headCacheKey = '';
@@ -569,6 +571,25 @@
       }
     }
 
+    function announceTokenStatus(message) {
+      var el = $('#tokens-status');
+      if (!el) return;
+      el.textContent = '';
+      el.textContent = message;
+    }
+
+    function focusTokenAction(action, prefix) {
+      var buttons = document.querySelectorAll(
+        '#tokens-list button[data-action="' + action + '"]'
+      );
+      for (var i = 0; i < buttons.length; i += 1) {
+        if (buttons[i].getAttribute('data-prefix') === prefix) {
+          buttons[i].focus();
+          return;
+        }
+      }
+    }
+
     function renderTokens() {
       if (!state.tokens) return;
       var list = $('#tokens-list');
@@ -577,17 +598,55 @@
         return;
       }
       list.innerHTML =
-        '<table class="data-table"><thead><tr><th>Prefix</th><th>Created</th>' +
-        '</tr></thead><tbody>' +
+        '<table class="data-table tokens-table"><thead><tr><th>Prefix</th><th>Created</th>' +
+        '<th class="token-actions-col">Actions</th></tr></thead><tbody>' +
         state.tokens
           .map(function (t) {
+            var prefix = esc(t.hash_prefix);
+            var confirming = state.revokingPrefix === t.hash_prefix;
+            var pending = confirming && state.revokingPending;
+            var disabledAttr = pending ? ' disabled' : '';
+            var actionHtml;
+            if (confirming) {
+              actionHtml =
+                '<span class="token-confirm-actions">' +
+                '<button class="btn small danger" type="button" data-action="confirm-revoke-token" data-prefix="' +
+                prefix +
+                '" aria-label="Confirm revoke token ' +
+                prefix +
+                '"' +
+                (pending ? ' aria-busy="true"' : '') +
+                disabledAttr +
+                '>' +
+                (pending ? 'Revoking...' : 'Confirm revoke') +
+                '</button>' +
+                '<button class="btn small" type="button" data-action="cancel-revoke-token" data-prefix="' +
+                prefix +
+                '" aria-label="Cancel revoking token ' +
+                prefix +
+                '"' +
+                disabledAttr +
+                '>Cancel</button>' +
+                '</span>';
+            } else {
+              actionHtml =
+                '<button class="btn small" type="button" data-action="revoke-token" data-prefix="' +
+                prefix +
+                '" aria-label="Revoke token ' +
+                prefix +
+                '">Revoke</button>';
+            }
             return (
-              '<tr class="token-row"><td class="token-prefix mono" title="token hash prefix">' +
-              esc(t.hash_prefix) +
+              '<tr class="token-row' +
+              (confirming ? ' confirming' : '') +
+              '"><td class="token-prefix mono" title="token hash prefix">' +
+              prefix +
               '</td><td class="token-created" title="' +
               esc(absTime(t.created_at)) +
               '">created ' +
               esc(timeAgo(t.created_at)) +
+              '</td><td class="token-actions">' +
+              actionHtml +
               '</td></tr>'
             );
           })
@@ -662,6 +721,15 @@
       return capi('GET', '/console/tokens').then(
         function (data) {
           state.tokens = (data && data.tokens) || [];
+          if (
+            state.revokingPrefix &&
+            !state.revokingPending &&
+            !state.tokens.some(function (t) {
+              return t.hash_prefix === state.revokingPrefix;
+            })
+          ) {
+            state.revokingPrefix = null;
+          }
           renderTokens();
         },
         function (err) {
@@ -784,6 +852,41 @@
       copyText($('#token-value').textContent, $('#copy-token-btn'));
     }
 
+    function cancelRevokeToken(restoreFocus) {
+      if (!state.revokingPrefix || state.revokingPending) return;
+      var prev = state.revokingPrefix;
+      state.revokingPrefix = null;
+      renderTokens();
+      if (restoreFocus) focusTokenAction('revoke-token', prev);
+    }
+
+    function onConfirmRevokeToken(prefix) {
+      if (!prefix || state.revokingPending) return;
+      state.revokingPrefix = prefix;
+      state.revokingPending = true;
+      renderTokens();
+      capi('DELETE', '/console/tokens/' + encodeURIComponent(prefix)).then(
+        function () {
+          state.revokingPrefix = null;
+          state.revokingPending = false;
+          announceTokenStatus('Token ' + prefix + ' revoked.');
+          refreshTokens(true);
+        },
+        function (err) {
+          state.revokingPending = false;
+          if (err.status === 401) return;
+          notify(err.message);
+          if (err.status === 404) {
+            state.revokingPrefix = null;
+            renderTokens();
+            refreshTokens(true);
+          } else {
+            renderTokens();
+          }
+        }
+      );
+    }
+
     function onLogout() {
       /* Even if the request fails, leaving is the right move: the me-check on
          the login page bounces back only if the session is genuinely alive. */
@@ -824,6 +927,20 @@
       'retry-boot': function () {
         location.reload();
       },
+      'revoke-token': function (el) {
+        if (state.revokingPending) return;
+        var prefix = el.getAttribute('data-prefix');
+        if (!prefix) return;
+        state.revokingPrefix = prefix;
+        renderTokens();
+        focusTokenAction('confirm-revoke-token', prefix);
+      },
+      'cancel-revoke-token': function () {
+        cancelRevokeToken(true);
+      },
+      'confirm-revoke-token': function (el) {
+        onConfirmRevokeToken(el.getAttribute('data-prefix'));
+      },
     };
 
     document.addEventListener('click', function (ev) {
@@ -831,6 +948,18 @@
       if (!el) return;
       var run = actions[el.getAttribute('data-action')];
       if (run) run(el);
+    });
+
+    document.addEventListener('keydown', function (ev) {
+      if (
+        ev.key === 'Escape' &&
+        !views.tokens.hidden &&
+        state.revokingPrefix &&
+        !state.revokingPending
+      ) {
+        ev.preventDefault();
+        cancelRevokeToken(true);
+      }
     });
 
     for (var mi = 0; mi < menuItems.length; mi += 1) {

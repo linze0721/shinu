@@ -34,12 +34,19 @@ use shinu_image::{
 
 const AUTH_HTML: &str = include_str!("../console/auth.html");
 const APP_HTML: &str = include_str!("../console/index.html");
+const DEVICE_HTML: &str = include_str!("../console/device.html");
 const APP_CSS: &str = include_str!("../console/app.css");
 const APP_JS: &str = include_str!("../console/app.js");
 const SESSION_COOKIE: &str = "shinu_session";
 const SESSION_DEFAULT_DAYS: i64 = 7;
 const SESSION_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const REGISTER_REQUESTS_PER_HOUR: usize = 5;
+const DEVICE_CODE_TTL_SECS: i64 = 600;
+const DEVICE_POLL_INTERVAL_SECS: i64 = 2;
+const DEVICE_START_PER_MIN: u32 = 20;
+const DEVICE_POLL_PER_MIN: u32 = 60;
+const ACCESS_TOKEN_DEFAULT_SECS: i64 = 3600;
+const REFRESH_TOKEN_DEFAULT_DAYS: i64 = 30;
 const LOGIN_FAILURE_MESSAGE: &str = "invalid email or password";
 const DUMMY_PASSWORD_HASH: &str = "pbkdf2$210000$0000000000000000000000000000000000000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -192,7 +199,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let purge_result = {
                 let connection = lock_db(&sweep_db);
-                state::purge_expired_sessions(&connection)
+                let sessions = state::purge_expired_sessions(&connection);
+                let _ = state::purge_expired_device_codes(&connection);
+                sessions
             };
             match purge_result {
                 Ok(removed) if removed > 0 => {
@@ -4555,6 +4564,7 @@ enum Endpoint {
     LoginPage,
     RegisterPage,
     AppPage,
+    DevicePage,
     Asset(&'static str),
     ConsoleRegister,
     ConsoleLogin,
@@ -4562,6 +4572,14 @@ enum Endpoint {
     ConsoleMe,
     ConsoleTokens,
     ConsoleToken(String),
+    ConsoleDevice,
+    ConsoleDeviceApprove,
+    ConsoleDeviceDeny,
+    AuthDeviceStart,
+    AuthDeviceToken,
+    AuthRefresh,
+    AuthRevoke,
+    AuthWhoami,
     Spaces,
     Templates,
     Template(String),
@@ -4606,6 +4624,7 @@ fn route(path: &str) -> Option<Endpoint> {
         "/login" => return Some(Endpoint::LoginPage),
         "/register" => return Some(Endpoint::RegisterPage),
         "/app" => return Some(Endpoint::AppPage),
+        "/device" => return Some(Endpoint::DevicePage),
         "/assets/app.css" => return Some(Endpoint::Asset("/assets/app.css")),
         "/assets/app.js" => return Some(Endpoint::Asset("/assets/app.js")),
         "/console/register" => return Some(Endpoint::ConsoleRegister),
@@ -4613,6 +4632,14 @@ fn route(path: &str) -> Option<Endpoint> {
         "/console/logout" => return Some(Endpoint::ConsoleLogout),
         "/console/me" => return Some(Endpoint::ConsoleMe),
         "/console/tokens" => return Some(Endpoint::ConsoleTokens),
+        "/console/device" => return Some(Endpoint::ConsoleDevice),
+        "/console/device/approve" => return Some(Endpoint::ConsoleDeviceApprove),
+        "/console/device/deny" => return Some(Endpoint::ConsoleDeviceDeny),
+        "/v1/auth/device" => return Some(Endpoint::AuthDeviceStart),
+        "/v1/auth/device/token" => return Some(Endpoint::AuthDeviceToken),
+        "/v1/auth/refresh" => return Some(Endpoint::AuthRefresh),
+        "/v1/auth/revoke" => return Some(Endpoint::AuthRevoke),
+        "/v1/auth/whoami" => return Some(Endpoint::AuthWhoami),
         _ => {}
     }
     if let Some(endpoint) = proxy_route(path_without_query, query) {
@@ -4887,12 +4914,21 @@ fn method_allowed(endpoint: &Endpoint, method: &str) -> bool {
         | Endpoint::LoginPage
         | Endpoint::RegisterPage
         | Endpoint::AppPage
+        | Endpoint::DevicePage
         | Endpoint::Asset(_)
         | Endpoint::ConsoleMe
+        | Endpoint::ConsoleDevice
+        | Endpoint::AuthWhoami
         | Endpoint::Images => method == "GET",
-        Endpoint::ConsoleRegister | Endpoint::ConsoleLogin | Endpoint::ConsoleLogout => {
-            method == "POST"
-        }
+        Endpoint::ConsoleRegister
+        | Endpoint::ConsoleLogin
+        | Endpoint::ConsoleLogout
+        | Endpoint::ConsoleDeviceApprove
+        | Endpoint::ConsoleDeviceDeny
+        | Endpoint::AuthDeviceStart
+        | Endpoint::AuthDeviceToken
+        | Endpoint::AuthRefresh
+        | Endpoint::AuthRevoke => method == "POST",
         Endpoint::ConsoleTokens => method == "GET" || method == "POST",
         Endpoint::ConsoleToken(_) => method == "DELETE",
         Endpoint::Spaces => method == "GET" || method == "POST",
@@ -6910,12 +6946,15 @@ fn proxy_bridge_error(space: &str, port: u16, failure: ProxyRelayFailure) -> shi
 #[derive(Debug)]
 enum Caller {
     Api { project: String },
+    Cli { user_id: String, project: String },
     Console { user_id: String, project: String },
 }
 
 fn caller_project(caller: &Caller) -> &str {
     match caller {
-        Caller::Api { project } | Caller::Console { project, .. } => project,
+        Caller::Api { project } | Caller::Cli { project, .. } | Caller::Console { project, .. } => {
+            project
+        }
     }
 }
 
@@ -6981,8 +7020,18 @@ fn authenticate(ctx: &Ctx<'_>, request: &http::Request) -> shinu::Result<Caller>
             .as_deref()
             .ok_or_else(|| shinu::Error::Auth("invalid token".into()))?;
         let tokens = shinu::token::load(ctx.root)?;
-        let project = shinu::token::authenticate(&tokens, plain)?;
-        return Ok(Caller::Api { project });
+        if let Ok(project) = shinu::token::authenticate(&tokens, plain) {
+            return Ok(Caller::Api { project });
+        }
+        let token_hash = shinu::sha256_hex(plain.as_bytes());
+        let connection = lock_db(ctx.db);
+        if let Some(identity) = state::lookup_cli_access_token(&connection, &token_hash)? {
+            return Ok(Caller::Cli {
+                user_id: identity.user_id,
+                project: identity.project,
+            });
+        }
+        return Err(shinu::Error::Auth("invalid token".into()));
     }
     let token = request
         .cookies
@@ -7241,6 +7290,263 @@ fn delete_console_token(ctx: &Ctx<'_>, project: &str, prefix: &str) -> shinu::Re
     Ok(json!({}))
 }
 
+fn access_token_ttl_secs() -> i64 {
+    std::env::var("SHINU_ACCESS_TOKEN_SECS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(ACCESS_TOKEN_DEFAULT_SECS)
+}
+
+fn refresh_token_ttl_days() -> i64 {
+    std::env::var("SHINU_REFRESH_TOKEN_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|days| *days > 0)
+        .unwrap_or(REFRESH_TOKEN_DEFAULT_DAYS)
+}
+
+fn generate_user_code() -> shinu::Result<String> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut code = String::with_capacity(9);
+    for (idx, byte) in bytes.iter().enumerate() {
+        if idx == 4 {
+            code.push('-');
+        }
+        code.push(ALPHABET[usize::from(byte & 0x1f)] as char);
+    }
+    Ok(code)
+}
+
+fn normalize_user_code(raw: &str) -> shinu::Result<String> {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.len() != 8 {
+        return Err(shinu::Error::Invalid(
+            "verification code must be 8 characters (XXXX-XXXX)".into(),
+        ));
+    }
+    Ok(format!("{}-{}", &cleaned[..4], &cleaned[4..]))
+}
+
+fn mint_cli_token_pair() -> shinu::Result<(String, String)> {
+    let access = format!("shinu_at_{}", shinu::token::mint()?);
+    let refresh = format!("shinu_rt_{}", shinu::token::mint()?);
+    Ok((access, refresh))
+}
+
+fn auth_device_start(ctx: &Ctx<'_>, client_ip: &str) -> shinu::Result<Value> {
+    ctx.rate
+        .check(&format!("device-start:{client_ip}"), DEVICE_START_PER_MIN)?;
+    let device_code = shinu::token::mint()?;
+    let device_code_hash = shinu::sha256_hex(device_code.as_bytes());
+    let user_code = generate_user_code()?;
+    {
+        let connection = lock_db(ctx.db);
+        state::create_device_code(
+            &connection,
+            &device_code_hash,
+            &user_code,
+            DEVICE_CODE_TTL_SECS,
+        )?;
+    }
+    Ok(json!({
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": "/device",
+        "verification_uri_complete": format!("/device?code={user_code}"),
+        "expires_in": DEVICE_CODE_TTL_SECS,
+        "interval": DEVICE_POLL_INTERVAL_SECS,
+    }))
+}
+
+fn auth_device_token(ctx: &Ctx<'_>, body: &[u8], client_ip: &str) -> shinu::Result<(u16, Value)> {
+    ctx.rate
+        .check(&format!("device-poll:{client_ip}"), DEVICE_POLL_PER_MIN)?;
+    let device_code = body_string(body, "device_code")?;
+    let device_code_hash = shinu::sha256_hex(device_code.as_bytes());
+    let outcome = {
+        let connection = lock_db(ctx.db);
+        state::poll_device_code(
+            &connection,
+            &device_code_hash,
+            Utc::now(),
+            DEVICE_POLL_INTERVAL_SECS,
+        )?
+    };
+    match outcome {
+        state::DevicePollOutcome::Pending => Ok((
+            202,
+            json!({
+                "status": "pending",
+                "interval": DEVICE_POLL_INTERVAL_SECS,
+            }),
+        )),
+        state::DevicePollOutcome::SlowDown => Ok((429, json!({ "error": "slow_down" }))),
+        state::DevicePollOutcome::Denied => Ok((403, json!({ "error": "authorization denied" }))),
+        state::DevicePollOutcome::Expired => Ok((410, json!({ "error": "device code expired" }))),
+        state::DevicePollOutcome::Consumed => {
+            Ok((400, json!({ "error": "authorization code already used" })))
+        }
+        state::DevicePollOutcome::NotFound => Ok((400, json!({ "error": "invalid device code" }))),
+        state::DevicePollOutcome::Approved { user_id, project } => {
+            let (access_token, refresh_token) = mint_cli_token_pair()?;
+            let access_hash = shinu::sha256_hex(access_token.as_bytes());
+            let refresh_hash = shinu::sha256_hex(refresh_token.as_bytes());
+            let token_id = Uuid::new_v4().to_string();
+            let connection = lock_db(ctx.db);
+            let expires_at = state::create_cli_token(
+                &connection,
+                &token_id,
+                &user_id,
+                &project,
+                &access_hash,
+                &refresh_hash,
+                access_token_ttl_secs(),
+                refresh_token_ttl_days(),
+            )?;
+            let email = state::user_email(&connection, &user_id)?;
+            Ok((
+                200,
+                json!({
+                    "status": "approved",
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "expires_at": expires_at.to_rfc3339(),
+                    "email": email,
+                    "project": project,
+                }),
+            ))
+        }
+    }
+}
+
+fn auth_refresh(ctx: &Ctx<'_>, body: &[u8]) -> shinu::Result<Value> {
+    let old_refresh = body_string(body, "refresh_token")?;
+    let old_refresh_hash = shinu::sha256_hex(old_refresh.as_bytes());
+    let (new_access, new_refresh) = mint_cli_token_pair()?;
+    let new_access_hash = shinu::sha256_hex(new_access.as_bytes());
+    let new_refresh_hash = shinu::sha256_hex(new_refresh.as_bytes());
+    let connection = lock_db(ctx.db);
+    let Some((identity, expires_at)) = state::rotate_cli_refresh_token(
+        &connection,
+        &old_refresh_hash,
+        &new_access_hash,
+        &new_refresh_hash,
+        access_token_ttl_secs(),
+        refresh_token_ttl_days(),
+    )?
+    else {
+        return Err(shinu::Error::Auth(
+            "invalid or expired refresh token".into(),
+        ));
+    };
+    let email = state::user_email(&connection, &identity.user_id)?;
+    Ok(json!({
+        "access_token": new_access,
+        "refresh_token": new_refresh,
+        "expires_at": expires_at.to_rfc3339(),
+        "email": email,
+        "project": identity.project,
+    }))
+}
+
+fn auth_revoke(ctx: &Ctx<'_>, request: &http::Request) -> shinu::Result<Value> {
+    let mut hashes = Vec::new();
+    if !request.body.is_empty() {
+        let value = parse_body(&request.body)?;
+        if let Some(refresh_token) = value.get("refresh_token").and_then(Value::as_str)
+            && !refresh_token.is_empty()
+        {
+            hashes.push(shinu::sha256_hex(refresh_token.as_bytes()));
+        }
+    }
+    if let Some(bearer) = request.token.as_deref()
+        && !bearer.is_empty()
+    {
+        hashes.push(shinu::sha256_hex(bearer.as_bytes()));
+    }
+    let connection = lock_db(ctx.db);
+    let mut revoked = 0usize;
+    for hash in hashes {
+        revoked += state::revoke_cli_token(&connection, &hash)?;
+    }
+    Ok(json!({ "revoked": revoked > 0 }))
+}
+
+fn auth_whoami(ctx: &Ctx<'_>, caller: &Caller) -> shinu::Result<Value> {
+    match caller {
+        Caller::Api { project } => Ok(json!({
+            "project": project,
+            "email": Value::Null,
+            "auth": "token",
+        })),
+        Caller::Cli { user_id, project } => {
+            let email = state::user_email(&lock_db(ctx.db), user_id)?;
+            Ok(json!({
+                "project": project,
+                "email": email,
+                "auth": "cli",
+            }))
+        }
+        Caller::Console { user_id, project } => {
+            let email = state::user_email(&lock_db(ctx.db), user_id)?;
+            Ok(json!({
+                "project": project,
+                "email": email,
+                "auth": "console",
+            }))
+        }
+    }
+}
+
+fn console_device_lookup(ctx: &Ctx<'_>, path: &str) -> shinu::Result<Value> {
+    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let raw_code = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "code")
+        .and_then(|(_, value)| decode_segment(value))
+        .ok_or_else(|| shinu::Error::Invalid("query parameter code is required".into()))?;
+    let user_code = normalize_user_code(&raw_code)?;
+    let connection = lock_db(ctx.db);
+    let Some(info) = state::lookup_device_code_by_user_code(&connection, &user_code)? else {
+        return Err(shinu::Error::NotFound("verification code not found".into()));
+    };
+    Ok(json!({
+        "user_code": info.user_code,
+        "status": info.status,
+        "expires_at": info.expires_at.to_rfc3339(),
+    }))
+}
+
+fn console_device_decision(
+    ctx: &Ctx<'_>,
+    caller: &Caller,
+    body: &[u8],
+    approve: bool,
+) -> shinu::Result<Value> {
+    let Caller::Console { user_id, project } = caller else {
+        return Err(shinu::Error::Auth("console session required".into()));
+    };
+    let raw_code = body_string(body, "user_code")?;
+    let user_code = normalize_user_code(&raw_code)?;
+    let connection = lock_db(ctx.db);
+    if approve {
+        state::approve_device_code(&connection, &user_code, user_id, project)?;
+        Ok(json!({ "status": "approved" }))
+    } else {
+        state::deny_device_code(&connection, &user_code)?;
+        Ok(json!({ "status": "denied" }))
+    }
+}
+
 fn respond_error(stream: &mut impl Write, status: u16, error: &shinu::Error) -> shinu::Result<()> {
     let body = if status >= 500 {
         eprintln!("{error}");
@@ -7388,6 +7694,46 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             }
             return Ok(());
         }
+        Endpoint::DevicePage => {
+            if matches!(
+                authenticate_optional(ctx, &request),
+                Some(Caller::Console { .. })
+            ) {
+                http::respond_html(&mut stream, 200, DEVICE_HTML)?;
+            } else {
+                let next = shinu_client::encode_query_value(&request.path);
+                http::respond_redirect(&mut stream, &format!("/login?next={next}"))?;
+            }
+            return Ok(());
+        }
+        Endpoint::AuthDeviceStart => {
+            match auth_device_start(ctx, &client_ip) {
+                Ok(body) => http::respond(&mut stream, 200, &body)?,
+                Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+            }
+            return Ok(());
+        }
+        Endpoint::AuthDeviceToken => {
+            match auth_device_token(ctx, &request.body, &client_ip) {
+                Ok((status, body)) => http::respond(&mut stream, status, &body)?,
+                Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+            }
+            return Ok(());
+        }
+        Endpoint::AuthRefresh => {
+            match auth_refresh(ctx, &request.body) {
+                Ok(body) => http::respond(&mut stream, 200, &body)?,
+                Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+            }
+            return Ok(());
+        }
+        Endpoint::AuthRevoke => {
+            match auth_revoke(ctx, &request) {
+                Ok(body) => http::respond(&mut stream, 200, &body)?,
+                Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+            }
+            return Ok(());
+        }
         Endpoint::Asset(path) => {
             let body = match *path {
                 "/assets/app.css" => APP_CSS.as_bytes(),
@@ -7464,7 +7810,10 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         Endpoint::ConsoleLogout
         | Endpoint::ConsoleMe
         | Endpoint::ConsoleTokens
-        | Endpoint::ConsoleToken(_) => {
+        | Endpoint::ConsoleToken(_)
+        | Endpoint::ConsoleDevice
+        | Endpoint::ConsoleDeviceApprove
+        | Endpoint::ConsoleDeviceDeny => {
             let Caller::Console { .. } = &caller else {
                 let error = shinu::Error::Auth("console session required".into());
                 respond_error(&mut stream, http::status_for(&error), &error)?;
@@ -7504,7 +7853,34 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
                         }
                     }
                 }
+                Endpoint::ConsoleDevice => match console_device_lookup(ctx, &request.path) {
+                    Ok(body) => http::respond(&mut stream, 200, &body)?,
+                    Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
+                },
+                Endpoint::ConsoleDeviceApprove => {
+                    match console_device_decision(ctx, &caller, &request.body, true) {
+                        Ok(body) => http::respond(&mut stream, 200, &body)?,
+                        Err(error) => {
+                            respond_error(&mut stream, http::status_for(&error), &error)?;
+                        }
+                    }
+                }
+                Endpoint::ConsoleDeviceDeny => {
+                    match console_device_decision(ctx, &caller, &request.body, false) {
+                        Ok(body) => http::respond(&mut stream, 200, &body)?,
+                        Err(error) => {
+                            respond_error(&mut stream, http::status_for(&error), &error)?;
+                        }
+                    }
+                }
                 _ => unreachable!("console endpoint was checked above"),
+            }
+            return Ok(());
+        }
+        Endpoint::AuthWhoami => {
+            match auth_whoami(ctx, &caller) {
+                Ok(body) => http::respond(&mut stream, 200, &body)?,
+                Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
             }
             return Ok(());
         }
@@ -12664,7 +13040,7 @@ esac
             project: "project-a".into(),
         };
         let api_result = match api {
-            super::Caller::Api { .. } => Ok::<(), shinu::Error>(()),
+            super::Caller::Api { .. } | super::Caller::Cli { .. } => Ok::<(), shinu::Error>(()),
             super::Caller::Console { .. } => super::check_console_csrf(&request),
         };
         assert!(api_result.is_ok());
@@ -12958,6 +13334,121 @@ esac
         .unwrap();
         let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn device_auth_end_to_end_csrf_rotation_and_revocation() {
+        let root = test_root("device-auth-e2e");
+        let db = Mutex::new(state::open(&root.join("state.db")).unwrap());
+        let registry = registry();
+        let ctx = console_ctx(&root, &db, &registry);
+
+        // Create a user + console session
+        let email = format!("cli-dev-{}@example.com", Uuid::new_v4());
+        let (user_id, project) =
+            state::create_user(&super::lock_db(&db), &email, super::DUMMY_PASSWORD_HASH).unwrap();
+        let session_plain = shinu::auth::new_session_token().unwrap();
+        let session_hash = shinu::sha256_hex(session_plain.as_bytes());
+        state::create_session(&super::lock_db(&db), &session_hash, &user_id, 7).unwrap();
+
+        // 1. Start device authorization
+        let start = super::auth_device_start(&ctx, "127.0.0.1").unwrap();
+        let device_code = start["device_code"].as_str().unwrap().to_owned();
+        let user_code = start["user_code"].as_str().unwrap().to_owned();
+        assert_eq!(start["expires_in"], 600);
+        assert_eq!(
+            start["verification_uri_complete"],
+            format!("/device?code={user_code}")
+        );
+
+        // 2. Console CSRF rejects missing/mismatched Origin on /console/device/approve
+        assert!(super::is_console_path("/console/device/approve"));
+        let bad_origin = console_request(Some("https://evil.example"), Some("api.example.com"));
+        assert!(super::check_console_csrf(&bad_origin).is_err());
+
+        // 3. Approve as console user
+        let console_caller = super::Caller::Console {
+            user_id,
+            project: project.clone(),
+        };
+        let approve_body = serde_json::to_vec(&json!({ "user_code": user_code })).unwrap();
+        let approved =
+            super::console_device_decision(&ctx, &console_caller, &approve_body, true).unwrap();
+        assert_eq!(approved["status"], "approved");
+
+        // Second approval fails (single-use)
+        assert!(
+            super::console_device_decision(&ctx, &console_caller, &approve_body, true).is_err()
+        );
+
+        // 4. Poll device token -> receives access + refresh tokens
+        let poll_body = serde_json::to_vec(&json!({ "device_code": device_code })).unwrap();
+        let (status, token_resp) = super::auth_device_token(&ctx, &poll_body, "127.0.0.1").unwrap();
+        assert_eq!(status, 200);
+        let access_1 = token_resp["access_token"].as_str().unwrap().to_owned();
+        let refresh_1 = token_resp["refresh_token"].as_str().unwrap().to_owned();
+        assert_eq!(token_resp["email"], email);
+        assert_eq!(token_resp["project"], project);
+
+        // Re-polling the same device_code fails (consumed)
+        let (status_again, _) = super::auth_device_token(&ctx, &poll_body, "127.0.0.1").unwrap();
+        assert_eq!(status_again, 400);
+
+        // 5. Authenticate via CLI access token and call whoami
+        let cli_req = super::http::Request {
+            method: "GET".into(),
+            path: "/v1/auth/whoami".into(),
+            token: Some(access_1.clone()),
+            authorization_present: true,
+            body: Vec::new(),
+            cookies: std::collections::HashMap::new(),
+            origin: None,
+            forwarded_proto: None,
+            host: Some("api.example.com".into()),
+        };
+        let caller = super::authenticate(&ctx, &cli_req).unwrap();
+        let whoami = super::auth_whoami(&ctx, &caller).unwrap();
+        assert_eq!(whoami["auth"], "cli");
+        assert_eq!(whoami["email"], email);
+        assert_eq!(whoami["project"], project);
+
+        // 6. Rotate refresh token
+        let refresh_body = serde_json::to_vec(&json!({ "refresh_token": refresh_1 })).unwrap();
+        let rotated = super::auth_refresh(&ctx, &refresh_body).unwrap();
+        let access_2 = rotated["access_token"].as_str().unwrap().to_owned();
+        let refresh_2 = rotated["refresh_token"].as_str().unwrap().to_owned();
+        assert_ne!(access_1, access_2);
+        assert_ne!(refresh_1, refresh_2);
+
+        // Old refresh token and old access token are rejected
+        assert!(super::auth_refresh(&ctx, &refresh_body).is_err());
+        assert!(super::authenticate(&ctx, &cli_req).is_err());
+
+        // New access token works
+        let cli_req_2 = super::http::Request {
+            token: Some(access_2),
+            ..cli_req
+        };
+        assert!(super::authenticate(&ctx, &cli_req_2).is_ok());
+
+        // 7. Revoke refresh token -> invalidates both access and refresh tokens
+        let revoke_req = super::http::Request {
+            method: "POST".into(),
+            path: "/v1/auth/revoke".into(),
+            token: None,
+            authorization_present: false,
+            body: serde_json::to_vec(&json!({ "refresh_token": refresh_2 })).unwrap(),
+            cookies: std::collections::HashMap::new(),
+            origin: None,
+            forwarded_proto: None,
+            host: Some("api.example.com".into()),
+        };
+        let revoked = super::auth_revoke(&ctx, &revoke_req).unwrap();
+        assert_eq!(revoked["revoked"], true);
+        assert!(super::authenticate(&ctx, &cli_req_2).is_err());
+        assert!(super::auth_refresh(&ctx, &revoke_req.body).is_err());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

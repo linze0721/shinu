@@ -9,15 +9,11 @@ use shinu_client::{
 use shinu_image::DEFAULT_DIFF_LIMIT;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -225,6 +221,19 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Authenticate with a Shinu server through the browser.
+    Login {
+        /// Do not attempt to open the verification URL in a browser automatically.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Revoke stored CLI credentials and remove them locally.
+    Logout,
+    /// Show the active authenticated account and project.
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -373,22 +382,37 @@ fn push_file(
         shinu_client::encode_path_segment(space),
         shinu_client::encode_query_value(guest_path)
     );
-    let mut stream = client
-        .start_request("POST", &target, source.length, false)
-        .map_err(|error| error.to_string())?;
-    copy_upload(&mut source.file, &mut stream, source.length)?;
-    stream.flush().map_err(|error| error.to_string())?;
-    let mut response = Client::read_response(stream).map_err(|error| error.to_string())?;
-    let body = response.read_body().map_err(|error| error.to_string())?;
-    let status = response.head().status;
-    if !(200..300).contains(&status) {
-        return Err(shinu_client::Error::http(status, body).to_string());
+    for attempt in 0..2 {
+        let mut stream = client
+            .start_request("POST", &target, source.length, false)
+            .map_err(|error| error.to_string())?;
+        copy_upload(&mut source.file, &mut stream, source.length)?;
+        stream.flush().map_err(|error| error.to_string())?;
+        let mut response = Client::read_response(stream).map_err(|error| error.to_string())?;
+        let body = response.read_body().map_err(|error| error.to_string())?;
+        let status = response.head().status;
+        if status == 401
+            && attempt == 0
+            && client
+                .refresh_after_unauthorized(None)
+                .map_err(|error| error.to_string())?
+        {
+            source
+                .file
+                .seek(SeekFrom::Start(0))
+                .map_err(|error| format!("could not rewind upload source for retry: {error}"))?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(shinu_client::Error::http(status, body).to_string());
+        }
+        let response = response_value_from_body(&body)?;
+        return response
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "push response did not include a byte count".to_string());
     }
-    let response = response_value_from_body(&body)?;
-    response
-        .get("bytes")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "push response did not include a byte count".to_string())
+    Err("push upload failed after token refresh".to_string())
 }
 
 fn pull_file(
@@ -501,12 +525,16 @@ fn proxy_vnc(client: &Client, space: &str, port: u16) -> Result<i32, String> {
     Ok(0)
 }
 
-fn proxy_vnc_connection(client: &Client, space: &str, mut local: TcpStream) -> Result<(), String> {
+fn proxy_vnc_connection(
+    client: &Client,
+    space: &str,
+    local: std::net::TcpStream,
+) -> Result<(), String> {
     let path = format!(
         "/v1/spaces/{}/vnc",
         shinu_client::encode_path_segment(space)
     );
-    let (mut remote, head) = client.open_raw_request("GET", &path).map_err(|error| {
+    let (remote, head) = client.open_raw_request("GET", &path).map_err(|error| {
         let message = error.to_string();
         if message == "HTTP response ended before the response headers" {
             "HTTP response ended before the VNC headers".to_owned()
@@ -520,61 +548,7 @@ fn proxy_vnc_connection(client: &Client, space: &str, mut local: TcpStream) -> R
             shinu_client::read_body(&mut reader, &head).map_err(|error| error.to_string())?;
         return Err(shinu_client::Error::http(head.status, body).to_string());
     }
-
-    let mut client_reader = local
-        .try_clone()
-        .map_err(|error| format!("could not clone VNC client stream: {error}"))?;
-    let mut remote_writer = remote
-        .try_clone()
-        .map_err(|error| format!("could not clone VNC endpoint stream: {error}"))?;
-    let stop_client_reader = Arc::new(AtomicBool::new(false));
-    let stop_client_reader_thread = Arc::clone(&stop_client_reader);
-    let client_thread = thread::spawn(move || {
-        // Do not half-close either socket: Firecracker's vsock multiplexer treats that as closing both directions.
-        if client_reader
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .is_err()
-        {
-            return;
-        }
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            match client_reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if remote_writer.write_all(&buffer[..count]).is_err() {
-                        break;
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    if stop_client_reader_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        match remote.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                if local.write_all(&buffer[..count]).is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    stop_client_reader.store(true, Ordering::Release);
-    let _ = client_thread.join();
-    Ok(())
+    remote.proxy_bidirectional(local)
 }
 struct UploadSource {
     file: File,
@@ -655,7 +629,7 @@ fn upload_source(path: &str) -> Result<UploadSource, String> {
     })
 }
 
-fn copy_upload(source: &mut File, target: &mut TcpStream, length: u64) -> Result<(), String> {
+fn copy_upload(source: &mut File, target: &mut impl Write, length: u64) -> Result<(), String> {
     let mut remaining = length;
     let mut buffer = [0u8; 8192];
     while remaining > 0 {
@@ -793,19 +767,211 @@ fn run_job_command(client: &Client, command: JobCommand) -> Result<i32, String> 
 }
 
 fn client_from_options(endpoint: Option<String>, token: Option<String>) -> Result<Client, String> {
-    let endpoint = endpoint.unwrap_or_else(shinu_client::endpoint_value_from_env_preserving_empty);
-    let token = token
-        .or_else(|| std::env::var("SHINU_TOKEN").ok())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "missing bearer token; create one with `shinu token new --project <id>` and set SHINU_TOKEN or pass --token"
-                .to_string()
-        })?;
-    Client::new(
-        Endpoint::parse(&endpoint).map_err(|error| error.to_string())?,
-        token,
-    )
-    .map_err(|error| error.to_string())
+    let env_endpoint = std::env::var("SHINU_ENDPOINT").ok();
+    let env_token = std::env::var("SHINU_TOKEN").ok();
+    Client::resolve(endpoint, token, env_endpoint, env_token, false)
+        .map_err(|error| error.to_string())
+}
+
+fn try_open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open";
+    let _ = process::Command::new(program)
+        .arg(url)
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        .spawn();
+}
+
+fn run_login(explicit_endpoint: Option<String>, no_browser: bool) -> Result<i32, String> {
+    let raw_endpoint = explicit_endpoint
+        .or_else(|| {
+            std::env::var("SHINU_ENDPOINT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| shinu_client::DEFAULT_ENDPOINT.to_owned());
+    let endpoint = Endpoint::parse(&raw_endpoint).map_err(|error| error.to_string())?;
+
+    let start_resp = shinu_client::request_public(&endpoint, "POST", "/v1/auth/device", None)
+        .and_then(Response::into_success)
+        .map_err(|error| error.to_string())?;
+    let start: Value = serde_json::from_slice(&start_resp.body)
+        .map_err(|error| format!("invalid device login response: {error}"))?;
+
+    let device_code = start
+        .get("device_code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "device login response is missing device_code".to_string())?;
+    let user_code = start
+        .get("user_code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "device login response is missing user_code".to_string())?;
+    let verify_path = start
+        .get("verification_uri_complete")
+        .and_then(Value::as_str)
+        .or_else(|| start.get("verification_uri").and_then(Value::as_str))
+        .unwrap_or("/device");
+    let expires_in = start
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(600);
+    let mut interval = start.get("interval").and_then(Value::as_u64).unwrap_or(2);
+    let verification_url = endpoint.url_for(verify_path);
+
+    println!("Open this URL in your browser to sign in:");
+    println!("  {verification_url}");
+    println!("Verification code: {user_code}");
+    println!("Waiting for browser approval...");
+
+    if !no_browser {
+        try_open_browser(&verification_url);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(expires_in);
+    let poll_body = serde_json::to_vec(&json!({ "device_code": device_code }))
+        .map_err(|error| error.to_string())?;
+
+    loop {
+        if Instant::now() >= deadline {
+            return Err("login timed out before browser approval".to_string());
+        }
+        thread::sleep(Duration::from_secs(interval.max(1)));
+        let response = shinu_client::request_public(
+            &endpoint,
+            "POST",
+            "/v1/auth/device/token",
+            Some(&poll_body),
+        )
+        .map_err(|error| error.to_string())?;
+
+        match response.status {
+            202 => {}
+            429 => {
+                interval = interval.saturating_add(1).min(10);
+            }
+            200 => {
+                let payload: Value = serde_json::from_slice(&response.body)
+                    .map_err(|error| format!("invalid token response: {error}"))?;
+                let access_token = payload
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "token response is missing access_token".to_string())?
+                    .to_owned();
+                let refresh_token = payload
+                    .get("refresh_token")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "token response is missing refresh_token".to_string())?
+                    .to_owned();
+                let expires_at = payload
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                let email = payload
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let project = payload
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+
+                let cred_path =
+                    shinu_client::default_credentials_path().map_err(|error| error.to_string())?;
+                let key = endpoint.canonical_url();
+                shinu_client::save_credential(
+                    &cred_path,
+                    &key,
+                    shinu_client::StoredCredential {
+                        access_token,
+                        refresh_token,
+                        expires_at,
+                        email: email.clone(),
+                        project: project.clone(),
+                    },
+                    true,
+                )
+                .map_err(|error| error.to_string())?;
+
+                match (email, project) {
+                    (Some(email), Some(project)) => {
+                        println!("Logged in to {key} as {email} (project {project}).");
+                    }
+                    (None, Some(project)) => {
+                        println!("Logged in to {key} (project {project}).");
+                    }
+                    _ => {
+                        println!("Logged in to {key}.");
+                    }
+                }
+                return Ok(0);
+            }
+            status => {
+                return Err(shinu_client::Error::http(status, response.body).to_string());
+            }
+        }
+    }
+}
+
+fn run_logout(explicit_endpoint: Option<String>) -> Result<i32, String> {
+    let cred_path = shinu_client::default_credentials_path().map_err(|error| error.to_string())?;
+    let store = shinu_client::load_store(&cred_path).map_err(|error| error.to_string())?;
+    let raw_endpoint = explicit_endpoint
+        .or_else(|| {
+            std::env::var("SHINU_ENDPOINT")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or(store.default_endpoint)
+        .unwrap_or_else(|| shinu_client::DEFAULT_ENDPOINT.to_owned());
+    let endpoint = Endpoint::parse(&raw_endpoint).map_err(|error| error.to_string())?;
+    let key = endpoint.canonical_url();
+
+    let removed =
+        shinu_client::remove_credential(&cred_path, &key).map_err(|error| error.to_string())?;
+    if let Some(cred) = removed {
+        let body = serde_json::to_vec(&json!({ "refresh_token": cred.refresh_token }))
+            .map_err(|error| error.to_string())?;
+        if let Err(error) =
+            shinu_client::request_public(&endpoint, "POST", "/v1/auth/revoke", Some(&body))
+                .and_then(Response::into_success)
+        {
+            eprintln!("warning: could not revoke token on server: {error}");
+        }
+        println!("Logged out of {key}.");
+    } else {
+        println!("No stored credentials for {key}.");
+    }
+    Ok(0)
+}
+
+fn run_whoami(client: &Client, as_json: bool) -> Result<i32, String> {
+    let response = request_json(client, "GET", "/v1/auth/whoami", None)?;
+    let body = successful_body(response)?;
+    if as_json {
+        let mut value = response_value_from_body(&body)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "endpoint".to_owned(),
+                Value::String(client.endpoint().canonical_url()),
+            );
+        }
+        let formatted = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+        println!("{formatted}");
+    } else {
+        let data = response_value_from_body(&body)?;
+        println!("endpoint: {}", client.endpoint().canonical_url());
+        if let Some(email) = data.get("email").and_then(Value::as_str) {
+            println!("email:    {email}");
+        }
+        println!("project:  {}", field_text(&data, "project"));
+        println!("auth:     {}", field_text(&data, "auth"));
+    }
+    Ok(0)
 }
 
 fn run() -> Result<i32, String> {
@@ -817,6 +983,12 @@ fn run() -> Result<i32, String> {
     } = Cli::parse();
     match command {
         Command::Token { command } => run_token(root, command),
+        Command::Login { no_browser } => run_login(endpoint, no_browser),
+        Command::Logout => run_logout(endpoint),
+        Command::Whoami { json } => {
+            let client = client_from_options(endpoint, token)?;
+            run_whoami(&client, json)
+        }
         command => {
             let client = client_from_options(endpoint, token)?;
             run_command(&client, command)
@@ -1520,6 +1692,10 @@ fi"#
         Command::Token { .. } => {
             return Err("token commands must be handled without an HTTP endpoint".to_string());
         }
+        Command::Login { .. } | Command::Logout => {
+            return Err("auth lifecycle commands must be handled before client setup".to_string());
+        }
+        Command::Whoami { json } => return run_whoami(client, json),
     }
     Ok(0)
 }
@@ -2845,5 +3021,53 @@ mod tests {
         let error = find_token_index(&tokens, "abc").unwrap_err();
         assert!(error.contains("multiple"));
         assert_eq!(find_token_index(&tokens, "abcdef"), Ok(0));
+    }
+
+    #[test]
+    fn cli_parses_login_logout_and_whoami_subcommands() {
+        let login = Cli::try_parse_from([
+            "shinu",
+            "login",
+            "--endpoint",
+            "https://api.example.com",
+            "--no-browser",
+        ])
+        .expect("parse login");
+        assert_eq!(login.endpoint.as_deref(), Some("https://api.example.com"));
+        assert!(matches!(login.command, Command::Login { no_browser: true }));
+
+        let logout = Cli::try_parse_from(["shinu", "logout"]).expect("parse logout");
+        assert!(matches!(logout.command, Command::Logout));
+
+        let whoami = Cli::try_parse_from(["shinu", "whoami", "--json"]).expect("parse whoami");
+        assert!(matches!(whoami.command, Command::Whoami { json: true }));
+    }
+
+    #[test]
+    fn credential_resolution_preserves_flag_over_env_over_store_precedence() {
+        let client = Client::resolve(
+            Some("https://flag.example.com".to_owned()),
+            Some("flag-token".to_owned()),
+            Some("https://env.example.com".to_owned()),
+            Some("env-token".to_owned()),
+            false,
+        )
+        .expect("flag precedence");
+        assert_eq!(
+            client.endpoint().canonical_url(),
+            "https://flag.example.com"
+        );
+        assert!(!client.is_refreshable());
+
+        let client = Client::resolve(
+            None,
+            None,
+            Some("https://env.example.com".to_owned()),
+            Some("env-token".to_owned()),
+            false,
+        )
+        .expect("env precedence");
+        assert_eq!(client.endpoint().canonical_url(), "https://env.example.com");
+        assert!(!client.is_refreshable());
     }
 }

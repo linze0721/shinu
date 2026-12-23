@@ -210,6 +210,19 @@
     area.appendChild(div);
   }
 
+  function safeNextUrl() {
+    try {
+      var params = new URLSearchParams(location.search);
+      var next = params.get('next');
+      if (next && next.charAt(0) === '/' && next.charAt(1) !== '/') {
+        return next;
+      }
+    } catch (_) {
+      /* ignore malformed search */
+    }
+    return null;
+  }
+
   /* ================= auth page ================= */
 
   function initAuth() {
@@ -221,6 +234,7 @@
     var submit = $('#submit-btn');
     var tabs = { login: $('#tab-login'), register: $('#tab-register') };
     var mode = /register/.test(location.pathname) ? 'register' : 'login';
+    var nextUrl = safeNextUrl();
 
     function showError(message) {
       errBox.textContent = message;
@@ -242,7 +256,8 @@
       /* Keep the URL in sync so a refresh keeps the mode. The History API
          throws on file:// previews, hence the protocol guard. */
       if (location.protocol.indexOf('http') === 0) {
-        history.replaceState(null, '', registering ? '/register' : '/login');
+        var nextQuery = nextUrl ? '?next=' + encodeURIComponent(nextUrl) : '';
+        history.replaceState(null, '', (registering ? '/register' : '/login') + nextQuery);
       }
     }
 
@@ -259,7 +274,9 @@
        leaving the page silently broken (also covers file:// previews). */
     api('GET', '/console/me').then(
       function () {
-        if (location.protocol.indexOf('http') === 0) location.replace('/app');
+        if (location.protocol.indexOf('http') === 0) {
+          location.replace(nextUrl || '/app');
+        }
       },
       function (err) {
         if (err.status === 0) {
@@ -294,7 +311,9 @@
         mode === 'register' ? 'Creating account…' : 'Logging in…';
       api('POST', '/console/' + mode, { email: address, password: secret }).then(
         function () {
-          if (location.protocol.indexOf('http') === 0) location.replace('/app');
+          if (location.protocol.indexOf('http') === 0) {
+            location.replace(nextUrl || '/app');
+          }
         },
         function (err) {
           /* Login failures deliberately don't reveal whether the email or the
@@ -595,16 +614,17 @@
         '</tbody></table>';
     }
 
-    /* Tokens are the one thing the console still creates; show how they plug
-       into the CLI. location.origin keeps the endpoint right on any host.
-       file:// previews have no origin — show a placeholder instead. */
+    /* Show browser login as the primary CLI setup command alongside
+       environment variables for headless automation and CI. */
     function renderCliSetup() {
       var origin =
         location.protocol.indexOf('http') === 0
           ? location.origin
-          : '<host>:<port>';
+          : 'https://<host>';
       $('#cli-setup').innerHTML =
-        '<p class="cli-title">Point the CLI at this server:</p>' +
+        '<p class="cli-title">Sign in interactively with the CLI:</p>' +
+        cliLines(['shinu login --endpoint ' + origin]) +
+        '<p class="cli-title cli-title-spaced">Or configure environment variables for headless / CI usage:</p>' +
         cliLines([
           'export SHINU_ENDPOINT=' + origin,
           'export SHINU_TOKEN=<token>',
@@ -885,12 +905,127 @@
     );
   }
 
+  /* ================= device approval page ================= */
+
+  function initDevice() {
+    var form = $('#device-form');
+    var codeInput = $('#device-code');
+    var accountEl = $('#device-account');
+    var errBox = $('#device-error');
+    var statusBox = $('#device-status');
+    var actionsBox = $('#device-actions');
+    var approveBtn = $('#approve-btn');
+    var denyBtn = $('#deny-btn');
+
+    function showError(message) {
+      errBox.textContent = message;
+      errBox.hidden = false;
+      statusBox.hidden = true;
+    }
+
+    function showStatus(message) {
+      statusBox.textContent = message;
+      statusBox.hidden = false;
+      errBox.hidden = true;
+    }
+
+    function normalizeCode(raw) {
+      var cleaned = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (cleaned.length > 4) {
+        return cleaned.slice(0, 4) + '-' + cleaned.slice(4, 8);
+      }
+      return cleaned;
+    }
+
+    try {
+      var params = new URLSearchParams(location.search);
+      var prefill = params.get('code');
+      if (prefill) {
+        codeInput.value = normalizeCode(prefill);
+      }
+    } catch (_) {
+      /* ignore malformed search */
+    }
+
+    api('GET', '/console/me').then(
+      function (me) {
+        if (me && me.email) {
+          accountEl.textContent =
+            'Signed in as ' + me.email + (me.project ? ' (' + me.project + ')' : '');
+        }
+        var initialCode = normalizeCode(codeInput.value);
+        if (initialCode.length === 9) {
+          api('GET', '/console/device?code=' + encodeURIComponent(initialCode)).then(
+            function (info) {
+              if (info && info.status && info.status !== 'pending') {
+                showError('This verification code is ' + info.status + '. Start a new `shinu login`.');
+                approveBtn.disabled = true;
+                denyBtn.disabled = true;
+              }
+            },
+            function (err) {
+              if (err.status !== 0) showError(err.message);
+            }
+          );
+        }
+      },
+      function (err) {
+        if (err.status === 401 && location.protocol.indexOf('http') === 0) {
+          var returnTo = location.pathname + location.search;
+          location.replace('/login?next=' + encodeURIComponent(returnTo));
+          return;
+        }
+        if (err.status === 0) {
+          showError('Cannot reach the shinu daemon. Is it running?');
+        }
+      }
+    );
+
+    function submitDecision(action) {
+      errBox.hidden = true;
+      var code = normalizeCode(codeInput.value);
+      codeInput.value = code;
+      if (code.length !== 9) {
+        showError('Enter the 8-character verification code from your terminal.');
+        codeInput.focus();
+        return;
+      }
+      approveBtn.disabled = true;
+      denyBtn.disabled = true;
+      api('POST', '/console/device/' + action, { user_code: code }).then(
+        function () {
+          actionsBox.hidden = true;
+          codeInput.disabled = true;
+          showStatus(
+            action === 'approve'
+              ? 'CLI login approved. You can close this tab and return to your terminal.'
+              : 'CLI login request denied.'
+          );
+        },
+        function (err) {
+          showError(err.message);
+          approveBtn.disabled = false;
+          denyBtn.disabled = false;
+        }
+      );
+    }
+
+    form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      submitDecision('approve');
+    });
+    denyBtn.addEventListener('click', function () {
+      submitDecision('deny');
+    });
+  }
+
   /* ================= dispatch ================= */
 
   var page = document.body ? document.body.getAttribute('data-page') : null;
   try {
     if (page === 'auth') initAuth();
     else if (page === 'console') initConsole();
+    else if (page === 'device') initDevice();
   } catch (err) {
     /* Last-resort feedback: never leave a silent white page. */
     var div = document.createElement('div');

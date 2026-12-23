@@ -10,6 +10,113 @@
     return document.querySelector(selector);
   }
 
+  /* Move keyboard focus to a visible target, adding tabindex="-1" to
+     non-interactive elements (headings, panels) only when needed. */
+  function moveFocus(targetEl) {
+    if (!targetEl || targetEl.hidden || typeof targetEl.focus !== 'function') {
+      return;
+    }
+    var tag = targetEl.tagName;
+    var nativelyFocusable =
+      tag === 'BUTTON' ||
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      (tag === 'A' && targetEl.hasAttribute('href'));
+    if (!nativelyFocusable && !targetEl.hasAttribute('tabindex')) {
+      targetEl.setAttribute('tabindex', '-1');
+    }
+    targetEl.focus();
+  }
+
+  function activePanelHeading() {
+    var panel = document.querySelector('.panel:not([hidden])');
+    if (!panel) return null;
+    var heading = panel.querySelector('h2');
+    if (heading && !heading.closest('[hidden]')) return heading;
+    return panel;
+  }
+
+  /* WAI-ARIA APG Tabs Pattern with automatic activation: manages roving
+     tabindex, aria-selected, controlled tabpanel aria-labelledby, click, and
+     ArrowLeft/ArrowRight/Home/End keyboard navigation with wrap-around. */
+  function initTablist(tablistEl, options) {
+    var noop = { activate: function () {} };
+    if (!tablistEl) return noop;
+    var tabs = Array.prototype.slice.call(
+      tablistEl.querySelectorAll('[role="tab"]')
+    );
+    if (tabs.length === 0) return noop;
+    var panelOpt = options && options.panel ? options.panel : null;
+    var onSelect =
+      options && typeof options.onSelect === 'function' ? options.onSelect : null;
+
+    function resolveTab(target) {
+      if (!target) return null;
+      if (typeof target === 'string') {
+        for (var i = 0; i < tabs.length; i += 1) {
+          if (tabs[i].id === target) return tabs[i];
+        }
+        return null;
+      }
+      return tabs.indexOf(target) !== -1 ? target : null;
+    }
+
+    function setActive(target, shouldFocus, notify) {
+      var activeTab = resolveTab(target);
+      if (!activeTab) return;
+      for (var i = 0; i < tabs.length; i += 1) {
+        var selected = tabs[i] === activeTab;
+        tabs[i].classList.toggle('active', selected);
+        tabs[i].setAttribute('aria-selected', String(selected));
+        tabs[i].setAttribute('tabindex', selected ? '0' : '-1');
+      }
+      var panel = panelOpt;
+      if (!panel) {
+        var controlsId = activeTab.getAttribute('aria-controls');
+        if (controlsId) panel = document.getElementById(controlsId);
+      }
+      if (panel && activeTab.id) {
+        panel.setAttribute('aria-labelledby', activeTab.id);
+      }
+      if (shouldFocus) {
+        activeTab.focus();
+      }
+      if (notify && onSelect) {
+        onSelect(activeTab);
+      }
+    }
+
+    for (var i = 0; i < tabs.length; i += 1) {
+      (function (tab) {
+        tab.addEventListener('click', function () {
+          setActive(tab, false, true);
+        });
+      })(tabs[i]);
+    }
+
+    tablistEl.addEventListener('keydown', function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      var current = ev.target && ev.target.closest ? ev.target.closest('[role="tab"]') : null;
+      var idx = tabs.indexOf(current);
+      if (idx === -1) return;
+      var nextIdx = -1;
+      if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+      else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = tabs.length - 1;
+      if (nextIdx === -1) return;
+      ev.preventDefault();
+      setActive(tabs[nextIdx], true, true);
+    });
+
+    return {
+      activate: function (target) {
+        setActive(target, false, false);
+      },
+    };
+  }
+
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
       return {
@@ -203,7 +310,16 @@
     close.setAttribute('aria-label', 'Dismiss');
     close.textContent = '×';
     close.addEventListener('click', function () {
+      var nextNotice = div.nextElementSibling || div.previousElementSibling;
       div.remove();
+      var nextClose = nextNotice
+        ? nextNotice.querySelector('.notice-close')
+        : area.querySelector('.notice-close');
+      if (nextClose) {
+        moveFocus(nextClose);
+      } else {
+        moveFocus(activePanelHeading());
+      }
     });
     div.appendChild(span);
     div.appendChild(close);
@@ -227,13 +343,17 @@
       errBox.hidden = false;
     }
 
+    var authTabs = initTablist($('.mode-tabs'), {
+      panel: $('#auth-panel'),
+      onSelect: function (tab) {
+        setMode(tab === tabs.register ? 'register' : 'login');
+      },
+    });
+
     function setMode(next) {
       mode = next;
       var registering = mode === 'register';
-      Object.keys(tabs).forEach(function (key) {
-        tabs[key].classList.toggle('active', key === mode);
-        tabs[key].setAttribute('aria-selected', String(key === mode));
-      });
+      authTabs.activate(tabs[mode]);
       submit.textContent = registering ? 'Create account' : 'Log in';
       password.autocomplete = registering ? 'new-password' : 'current-password';
       hint.hidden = !registering;
@@ -246,12 +366,6 @@
       }
     }
 
-    tabs.login.addEventListener('click', function () {
-      setMode('login');
-    });
-    tabs.register.addEventListener('click', function () {
-      setMode('register');
-    });
     setMode(mode);
 
     /* Already signed in → straight to the console. A 401 means "stay";
@@ -728,11 +842,15 @@
       }
     }
 
+    var historyTabs = initTablist($('#detail-main .tabs'), {
+      panel: $('#commit-list'),
+      onSelect: function (tab) {
+        setTab(tab.id === 'tab-reflog' ? 'reflog' : 'log');
+      },
+    });
+
     function setHistoryTab(tab) {
-      $('#tab-log').classList.toggle('active', tab === 'log');
-      $('#tab-log').setAttribute('aria-selected', String(tab === 'log'));
-      $('#tab-reflog').classList.toggle('active', tab === 'reflog');
-      $('#tab-reflog').setAttribute('aria-selected', String(tab === 'reflog'));
+      historyTabs.activate(tab === 'reflog' ? $('#tab-reflog') : $('#tab-log'));
     }
 
     function selectSpace(name) {
@@ -747,6 +865,7 @@
       /* selecting a space jumps to its save points, mirroring the old
          side-by-side layout where the detail appeared on selection */
       setView('commits');
+      moveFocus($('#detail-title'));
       loadHistory('log');
     }
 
@@ -762,6 +881,7 @@
 
     function onNewToken() {
       var tokenBtn = $('#new-token-btn');
+      var revealed = false;
       tokenBtn.disabled = true;
       capi('POST', '/console/tokens', {}).then(
         function (data) {
@@ -769,6 +889,8 @@
             $('#token-value').textContent = data.token;
             $('#token-reveal').hidden = false;
             $('#copy-token-btn').textContent = 'Copy';
+            revealed = true;
+            moveFocus($('#copy-token-btn'));
           }
           refreshTokens(true);
         },
@@ -777,6 +899,9 @@
         }
       ).then(function () {
         tokenBtn.disabled = false;
+        if (!revealed && document.activeElement === document.body) {
+          moveFocus(tokenBtn);
+        }
       });
     }
 
@@ -804,14 +929,17 @@
       },
       'retry-spaces': function () {
         showLoading('#spaces-list');
+        moveFocus($('#spaces-list'));
         refreshSpaces(false);
       },
       'retry-quota': function () {
         showLoading('#meters');
+        moveFocus($('#meters'));
         refreshQuota(false);
       },
       'retry-tokens': function () {
         showLoading('#tokens-list');
+        moveFocus($('#tokens-list'));
         refreshTokens(false);
       },
       'retry-history': function () {
@@ -819,6 +947,7 @@
         if (state.tab === 'log') state.log = null;
         else state.reflog = null;
         renderCommitList();
+        moveFocus($('#commit-list'));
         loadHistory(state.tab);
       },
       'retry-boot': function () {
@@ -841,17 +970,12 @@
 
     $('#refresh-btn').addEventListener('click', refreshAll);
     $('#logout-btn').addEventListener('click', onLogout);
-    $('#tab-log').addEventListener('click', function () {
-      setTab('log');
-    });
-    $('#tab-reflog').addEventListener('click', function () {
-      setTab('reflog');
-    });
     $('#new-token-btn').addEventListener('click', onNewToken);
     $('#copy-token-btn').addEventListener('click', onCopyToken);
     $('#dismiss-token-btn').addEventListener('click', function () {
       $('#token-reveal').hidden = true;
       $('#token-value').textContent = '';
+      moveFocus($('#new-token-btn'));
     });
 
     renderCliSetup();

@@ -53,7 +53,7 @@ if (location.protocol === 'file:') {
           <h2>Spaces</h2>
           <button class="btn small" id="refresh-btn" type="button">Refresh</button>
         </div>
-        <div id="spaces-list">
+        <div id="spaces-list" role="region" aria-label="Spaces table" tabindex="0">
           <div class="state"><span class="spin"></span>Loading…</div>
         </div>
       </section>
@@ -68,11 +68,11 @@ if (location.protocol === 'file:') {
           </div>
           <p class="detail-meta" id="detail-expiry"></p>
           <div class="cli-box" id="cli-box"></div>
-          <div class="tabs" role="tablist">
-            <button type="button" id="tab-log" role="tab" aria-selected="true" class="active">History</button>
-            <button type="button" id="tab-reflog" role="tab" aria-selected="false">Archive</button>
+          <div class="tabs" role="tablist" aria-label="Space history views">
+            <button type="button" id="tab-log" role="tab" aria-selected="true" aria-controls="commit-list" tabindex="0" class="active">History</button>
+            <button type="button" id="tab-reflog" role="tab" aria-selected="false" aria-controls="commit-list" tabindex="-1">Archive</button>
           </div>
-          <div id="commit-list">
+          <div id="commit-list" role="tabpanel" aria-labelledby="tab-log" tabindex="0">
             <div class="state"><span class="spin"></span>Loading…</div>
           </div>
         </div>
@@ -91,7 +91,7 @@ if (location.protocol === 'file:') {
             <button class="btn small" id="dismiss-token-btn" type="button">Done</button>
           </div>
         </div>
-        <div id="tokens-list">
+        <div id="tokens-list" role="region" aria-label="API tokens table" tabindex="0">
           <div class="state"><span class="spin"></span>Loading…</div>
         </div>
         <div class="cli-setup" id="cli-setup"></div>
@@ -100,7 +100,7 @@ if (location.protocol === 'file:') {
 
       <section class="panel" id="quota-panel" aria-label="Quota and usage" hidden>
         <div class="panel-head"><h2>Quota &amp; usage</h2></div>
-        <div id="meters">
+        <div id="meters" role="region" aria-label="Quota and usage table" tabindex="0">
           <div class="state"><span class="spin"></span>Loading…</div>
         </div>
         <p class="usage-line" id="usage-line"></p>

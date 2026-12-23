@@ -161,10 +161,10 @@ enum Command {
     },
     Checkout {
         space: String,
-        commit: Uuid,
+        commit: String,
     },
     Fork {
-        commit: Uuid,
+        commit: String,
         name: String,
         #[arg(long, value_name = "DURATION", value_parser = parse_ttl_duration)]
         ttl: Option<u64>,
@@ -188,7 +188,7 @@ enum Command {
     },
     #[command(name = "rmckpt")]
     RmCkpt {
-        commit: Uuid,
+        commit: String,
         /// Clear space and checkpoint parent links to this commit instead of refusing.
         #[arg(long)]
         detach: bool,
@@ -231,7 +231,7 @@ enum Command {
 enum TemplateCommand {
     Create {
         name: String,
-        commit: Uuid,
+        commit: String,
     },
     Ls {
         #[arg(long)]
@@ -898,8 +898,16 @@ fn fork_space_body(name: &str, ttl_seconds: Option<u64>) -> Value {
     Value::Object(object)
 }
 
-fn template_create_body(name: &str, checkpoint: Uuid) -> Value {
-    json!({"name": name, "checkpoint": checkpoint.to_string()})
+fn template_create_body(name: &str, checkpoint: &str) -> Value {
+    json!({"name": name, "checkpoint": checkpoint})
+}
+
+fn commit_path(commit: &str) -> String {
+    format!("/v1/commits/{}", encode_path_segment(commit))
+}
+
+fn commit_fork_path(commit: &str) -> String {
+    format!("{}/fork", commit_path(commit))
 }
 
 fn template_path(name: &str) -> String {
@@ -1300,7 +1308,7 @@ fi"#
                 client,
                 "POST",
                 &format!("/v1/spaces/{}/checkout", encode_path_segment(&space)),
-                Some(json!({ "commit": commit.to_string() })),
+                Some(json!({ "commit": commit })),
             )?)?;
             println!(
                 "checked out {} (auto commit {})",
@@ -1318,7 +1326,7 @@ fi"#
             let data = response_value(request_json(
                 client,
                 "POST",
-                &format!("/v1/commits/{commit}/fork"),
+                &commit_fork_path(&commit),
                 Some({
                     let mut body = fork_space_body(&name, ttl);
                     if let Some(cap) = write_cap_mib {
@@ -1366,7 +1374,7 @@ fi"#
             let data = response_value(request_json(
                 client,
                 "DELETE",
-                &format!("/v1/commits/{commit}"),
+                &commit_path(&commit),
                 detach.then(|| json!({ "detach": true })),
             )?)?;
             println!("removed {}", field_text(&data, "removed"));
@@ -1477,7 +1485,7 @@ fi"#
                     client,
                     "POST",
                     "/v1/templates",
-                    Some(template_create_body(&name, commit)),
+                    Some(template_create_body(&name, &commit)),
                 )?)?;
                 println!(
                     "created template {}  {}",
@@ -2307,7 +2315,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_nested_template_commands_and_full_uuid_commit() {
+    fn parses_nested_template_commands_and_commit_prefixes() {
         let checkpoint = "00000000-0000-0000-0000-000000000000";
         let cli = Cli::try_parse_from(["shinu", "template", "create", "release", checkpoint])
             .expect("parse template create");
@@ -2316,12 +2324,43 @@ mod tests {
                 command: TemplateCommand::Create { name, commit },
             } => {
                 assert_eq!(name, "release");
-                assert_eq!(commit.to_string(), checkpoint);
+                assert_eq!(commit, checkpoint);
             }
             _ => panic!("unexpected command parsed"),
         }
 
-        assert!(Cli::try_parse_from(["shinu", "template", "create", "release", "short"]).is_err());
+        let cli = Cli::try_parse_from(["shinu", "template", "create", "release", "deadbeef"])
+            .expect("parse template create with commit prefix");
+        match cli.command {
+            Command::Template {
+                command: TemplateCommand::Create { name, commit },
+            } => {
+                assert_eq!(name, "release");
+                assert_eq!(commit, "deadbeef");
+            }
+            _ => panic!("unexpected command parsed"),
+        }
+
+        let cli = Cli::try_parse_from(["shinu", "checkout", "web", "deadbeef"])
+            .expect("parse checkout with commit prefix");
+        assert!(matches!(
+            cli.command,
+            Command::Checkout { space, commit } if space == "web" && commit == "deadbeef"
+        ));
+
+        let cli = Cli::try_parse_from(["shinu", "fork", "deadbeef", "branch"])
+            .expect("parse fork with commit prefix");
+        assert!(matches!(
+            cli.command,
+            Command::Fork { commit, name, .. } if commit == "deadbeef" && name == "branch"
+        ));
+
+        let cli = Cli::try_parse_from(["shinu", "rmckpt", "deadbeef"])
+            .expect("parse rmckpt with commit prefix");
+        assert!(matches!(
+            cli.command,
+            Command::RmCkpt { commit, detach: false } if commit == "deadbeef"
+        ));
     }
 
     #[test]
@@ -2358,14 +2397,25 @@ mod tests {
 
     #[test]
     fn template_request_body_and_paths_are_concrete_and_encoded() {
-        let checkpoint = Uuid::parse_str("00000000-0000-0000-0000-000000000000")
-            .expect("template checkpoint UUID");
+        let checkpoint = "00000000-0000-0000-0000-000000000000";
         assert_eq!(
             template_create_body("release", checkpoint),
             json!({
                 "name": "release",
                 "checkpoint": "00000000-0000-0000-0000-000000000000"
             })
+        );
+        assert_eq!(
+            template_create_body("release", "deadbeef"),
+            json!({
+                "name": "release",
+                "checkpoint": "deadbeef"
+            })
+        );
+        assert_eq!(commit_path("dead/beef"), "/v1/commits/dead%2Fbeef");
+        assert_eq!(
+            commit_fork_path("dead/beef?x=1"),
+            "/v1/commits/dead%2Fbeef%3Fx%3D1/fork"
         );
         assert_eq!(
             template_path("release/name"),

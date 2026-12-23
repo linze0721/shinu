@@ -15,7 +15,11 @@
      white      on jade-600         5.07:1  (the primary control)
      red        #b42318 on canvas   5.90:1  (errors only)
      amber      #8a5a00 on canvas   5.32:1  (warnings only)
-   jade-500 #2f9b73 is 3.26:1: fills and decoration only, never text. */
+   jade-500 #2f9b73 is 3.26:1: fills and decoration only, never text.
+   Non-text boundaries and graphics (WCAG 2.2 SC 1.4.11 >= 3.0:1):
+     control-edge        #7b8490 on surface 3.79:1 / canvas 3.56:1 / sunken 3.40:1
+     control-edge-accent #2f9b73 on surface 3.47:1 / canvas 3.26:1 / jade-50 3.17:1
+     graphic-edge        #818a96 on surface 3.49:1 */
 
 :root {
   --canvas: #f7f8f9;
@@ -30,6 +34,11 @@
   /* hairlines */
   --edge: #e6e9ec;
   --edge-strong: #d6dbe0;
+
+  /* semantic non-text contrast boundaries and graphics (WCAG 2.2 SC 1.4.11) */
+  --control-edge: #7b8490;
+  --control-edge-accent: #2f9b73;
+  --graphic-edge: #818a96;
 
   /* jade: the single accent */
   --jade-50: #edf7f2;
@@ -171,7 +180,7 @@ code {
   color: var(--jade-700);
   font-weight: 500;
   padding: 8px 16px;
-  border: 1px solid var(--jade-300);
+  border: 1px solid var(--control-edge-accent);
   border-radius: var(--radius-pill);
   box-shadow: var(--shadow-rest);
 }
@@ -190,7 +199,7 @@ code {
   font-weight: 500;
   color: var(--ink-soft);
   background: var(--surface);
-  border: 1px solid var(--edge-strong);
+  border: 1px solid var(--control-edge);
   border-radius: var(--radius-pill);
   padding: 6px 16px;
   cursor: pointer;
@@ -252,14 +261,12 @@ code {
   font: inherit;
   color: var(--ink);
   background: var(--surface);
-  border: 1px solid var(--edge-strong);
+  border: 1px solid var(--control-edge);
   border-radius: var(--radius-sm);
   padding: 8px 12px;
   width: 100%;
   min-width: 0;
-  transition:
-    border-color 180ms var(--ease-soft),
-    box-shadow 180ms var(--ease-soft);
+  transition: border-color 180ms var(--ease-soft);
 }
 
 input::placeholder {
@@ -268,9 +275,9 @@ input::placeholder {
 }
 
 .page-auth input:focus {
-  outline: none;
+  outline: 2px solid var(--jade-600);
+  outline-offset: 2px;
   border-color: var(--jade-600);
-  box-shadow: 0 0 0 3px var(--jade-100);
 }
 
 .field {
@@ -413,13 +420,14 @@ input::placeholder {
   font: inherit;
   color: var(--ink-soft);
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-sm);
   padding: 7px 12px;
   margin: 1px 0;
   cursor: pointer;
   transition:
     background-color 180ms var(--ease-soft),
+    border-color 180ms var(--ease-soft),
     color 180ms var(--ease-soft);
 }
 
@@ -431,6 +439,7 @@ input::placeholder {
 .menu-item.active {
   color: var(--jade-700);
   background: var(--jade-50);
+  border: 1px solid var(--control-edge-accent);
   font-weight: 500;
 }
 
@@ -764,12 +773,13 @@ tr.commit-row td {
   font-size: 13px;
   color: var(--ink-soft);
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   padding: 4px 14px;
   cursor: pointer;
   transition:
     background-color 180ms var(--ease-soft),
+    border-color 180ms var(--ease-soft),
     color 180ms var(--ease-soft);
 }
 
@@ -785,6 +795,7 @@ tr.commit-row td {
 .tabs button.active {
   background: var(--surface);
   color: var(--ink);
+  border: 1px solid var(--control-edge);
   font-weight: 500;
   box-shadow: var(--shadow-rest);
 }
@@ -798,6 +809,7 @@ tr.commit-row td {
 .meter {
   height: 8px;
   background: var(--sunken);
+  border: 1px solid var(--control-edge);
   border-radius: var(--radius-pill);
   overflow: hidden;
 }
@@ -851,7 +863,7 @@ tr.commit-row td {
   min-width: 0;
   overflow-wrap: break-word;
   background: var(--surface);
-  border: 1px solid var(--edge-strong);
+  border: 1px solid var(--control-edge);
   border-radius: var(--radius-sm);
   padding: 6px 10px;
   font-size: 13px;
@@ -956,12 +968,13 @@ tr.commit-row td {
   font-size: 13px;
   color: var(--ink-soft);
   background: transparent;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   padding: 5px 0;
   cursor: pointer;
   transition:
     background-color 180ms var(--ease-soft),
+    border-color 180ms var(--ease-soft),
     color 180ms var(--ease-soft);
 }
 
@@ -977,6 +990,7 @@ tr.commit-row td {
 .mode-tabs button.active {
   background: var(--surface);
   color: var(--ink);
+  border: 1px solid var(--control-edge);
   font-weight: 500;
   box-shadow: var(--shadow-rest);
 }
@@ -1026,6 +1040,7 @@ tr.commit-row td {
   .menu-item.active {
     background: var(--surface);
     color: var(--ink);
+    border: 1px solid var(--control-edge);
     box-shadow: var(--shadow-rest);
   }
 

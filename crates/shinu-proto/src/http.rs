@@ -465,7 +465,7 @@ mod http_tests {
         assert_eq!(request.path, "/v1/spaces");
         assert_eq!(request.token, None);
         assert!(!request.authorization_present);
-        assert!(request.body.is_empty());
+        assert_eq!(request.body, b"");
     }
 
     #[test]

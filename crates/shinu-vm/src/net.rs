@@ -454,7 +454,10 @@ mod network_tests {
             parse_net_allow("10.42.0.0/16, 192.168.5.0/24").expect("valid CIDRs"),
             vec!["10.42.0.0/16".to_owned(), "192.168.5.0/24".to_owned()]
         );
-        assert!(parse_net_allow("").expect("empty allow list").is_empty());
+        assert_eq!(
+            parse_net_allow("").expect("empty allow list"),
+            Vec::<String>::new()
+        );
         assert!(parse_net_allow("10.0.0.0/33").is_err());
         assert!(parse_net_allow("10.0.0.0/8,").is_err());
     }
@@ -484,10 +487,9 @@ mod network_tests {
                 destination: Some("127.0.0.1".to_owned()),
             }]
         );
-        assert!(
-            parse_host_allow("")
-                .expect("empty host allow list")
-                .is_empty()
+        assert_eq!(
+            parse_host_allow("").expect("empty host allow list"),
+            Vec::<HostAllow>::new()
         );
         for malformed in [
             "icmp:23000",

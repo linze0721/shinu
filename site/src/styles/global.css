@@ -58,11 +58,14 @@
   --radius-lg: 16px;
 
   --ease-soft: cubic-bezier(0.22, 0.61, 0.36, 1);
+
+  --header-height: 4.5rem;
 }
 
 @layer base {
   html {
     scroll-behavior: smooth;
+    scroll-padding-top: calc(var(--header-height) + 1rem);
     background-color: var(--color-canvas);
     color-scheme: light;
   }

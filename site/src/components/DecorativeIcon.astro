@@ -1,0 +1,13 @@
+---
+import { Icon } from "astro-icon/components";
+import type { ComponentProps } from "astro/types";
+
+type Props = Omit<
+  ComponentProps<typeof Icon>,
+  "title" | "desc" | "aria-hidden" | "focusable"
+>;
+
+const props = Astro.props;
+---
+
+<Icon {...props} aria-hidden="true" focusable="false" />

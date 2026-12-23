@@ -777,6 +777,38 @@ pub fn find_ckpt(conn: &Connection, id: Uuid, project: &str) -> Result<Option<Ck
     .map_err(Into::into)
 }
 
+/// Resolves a checkpoint by full UUID or lowercase hex prefix within one
+/// project's namespace.
+///
+/// Full UUIDs take the fast primary-key + `ckpts_project` lookup path via
+/// [`find_ckpt`]. Prefix queries filter by `project` first using the
+/// `ckpts_project` index so checkpoints in other projects remain invisible.
+pub fn resolve_ckpt(conn: &Connection, raw: &str, project: &str) -> Result<Ckpt> {
+    match crate::chain::CkptRef::parse(raw)? {
+        crate::chain::CkptRef::Exact(id) => find_ckpt(conn, id, project)?
+            .ok_or_else(|| Error::NotFound(format!("checkpoint not found: {raw}"))),
+        crate::chain::CkptRef::Prefix(prefix) => {
+            let prefix_len = i64::try_from(prefix.len()).map_err(|error| {
+                Error::Invalid(format!("checkpoint prefix length invalid: {error}"))
+            })?;
+            let mut stmt = conn.prepare(
+                "SELECT id, space, project, parent, auto, full, base, snapshot_version, note, created_at, vcpus, mem_mib, disk_mib, readiness FROM ckpts WHERE project = ?1 AND substr(id, 1, ?3) = ?2 ORDER BY id",
+            )?;
+            let mut matches = stmt
+                .query_map(params![project, prefix, prefix_len], ckpt_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            match matches.len() {
+                0 => Err(Error::NotFound(format!("checkpoint not found: {raw}"))),
+                1 => Ok(matches.remove(0)),
+                _ => {
+                    let ids = matches.iter().map(|ckpt| ckpt.id).collect::<Vec<_>>();
+                    Err(crate::chain::ambiguous_ckpt_error(raw, &ids))
+                }
+            }
+        }
+    }
+}
+
 pub fn count_spaces(conn: &Connection, project: &str) -> Result<u32> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM spaces WHERE project = ?1",
@@ -2649,5 +2681,83 @@ mod db_tests {
         clear_project_limits(&conn, "alpha").unwrap();
         assert!(project_limit_overrides(&conn, "alpha").unwrap().is_none());
         assert!(project_limits(&conn, "alpha").unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_ckpt_supports_exact_uuid_unique_prefix_ambiguity_and_isolation() {
+        let conn = db();
+        let space_a = Uuid::from_u128(1);
+        let space_b = Uuid::from_u128(2);
+        let first = Uuid::from_u128(0xabcd_ef01_1111_0000_0000_0000_0000_0001);
+        let second = Uuid::from_u128(0xabcd_ef01_2222_0000_0000_0000_0000_0002);
+        let unique = Uuid::from_u128(0xdead_beef_0000_0000_0000_0000_0000_0003);
+        let foreign = Uuid::from_u128(0xfeed_face_0000_0000_0000_0000_0000_0004);
+        let now = Utc::now();
+        let make_ckpt = |id: Uuid, space: Uuid, project: &str| Ckpt {
+            id,
+            space,
+            project: project.to_owned(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            note: "snap".to_owned(),
+            created_at: now,
+            snapshot_version: None,
+            readiness: None,
+        };
+        store(
+            &conn,
+            &State {
+                spaces: Vec::new(),
+                ckpts: vec![
+                    make_ckpt(first, space_a, "alpha"),
+                    make_ckpt(second, space_a, "alpha"),
+                    make_ckpt(unique, space_a, "alpha"),
+                    make_ckpt(foreign, space_b, "beta"),
+                ],
+                templates: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_ckpt(&conn, &unique.to_string(), "alpha")
+                .unwrap()
+                .id,
+            unique
+        );
+        assert_eq!(resolve_ckpt(&conn, "deadbeef", "alpha").unwrap().id, unique);
+        assert_eq!(
+            resolve_ckpt(&conn, "abcdef011111", "alpha").unwrap().id,
+            first
+        );
+        assert_eq!(
+            resolve_ckpt(&conn, "abcdef01-2222", "alpha").unwrap().id,
+            second
+        );
+
+        let err = resolve_ckpt(&conn, "abcdef01", "alpha").unwrap_err();
+        match err {
+            Error::Invalid(message) => {
+                assert!(message.contains("ambiguous"), "unexpected: {message}");
+                assert!(message.contains(&first.to_string()));
+                assert!(message.contains(&second.to_string()));
+                assert!(message.contains("longer prefix"));
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+
+        let foreign_err = resolve_ckpt(&conn, "feedface", "alpha").unwrap_err();
+        let missing_err = resolve_ckpt(&conn, "11112222", "alpha").unwrap_err();
+        assert!(matches!(foreign_err, Error::NotFound(_)));
+        assert!(matches!(missing_err, Error::NotFound(_)));
+        assert_eq!(
+            foreign_err.to_string().replace("feedface", "<ref>"),
+            missing_err.to_string().replace("11112222", "<ref>")
+        );
     }
 }

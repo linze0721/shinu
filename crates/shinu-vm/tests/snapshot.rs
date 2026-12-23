@@ -314,7 +314,10 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
             let bin = guest.dir.join("bin");
             std::fs::create_dir(&bin).unwrap();
             let executable = bin.join("snapshot-tests");
-            std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            let current_exe = std::env::current_exe().unwrap();
+            if std::fs::hard_link(&current_exe, &executable).is_err() {
+                std::fs::copy(&current_exe, &executable).unwrap();
+            }
             std::fs::write(bin.join("shinu-vsock"), "").unwrap();
             let ssh = bin.join("ssh");
             std::fs::write(
@@ -326,20 +329,31 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
             )
             .unwrap();
             std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let output = Command::new(executable)
-                .args([
-                    "--exact",
-                    "missing_or_failed_worker_falls_back_to_ssh_and_requires_success",
-                ])
-                .env(CHILD, &guest.dir)
-                .env("EXPECT_SUCCESS", if succeeds { "yes" } else { "no" })
-                .env("ATTEMPTS", guest.dir.join("attempts"))
-                .env(
-                    "PATH",
-                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-                )
-                .output()
-                .unwrap();
+            let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            let mut attempts = 0;
+            let output = loop {
+                match Command::new(&executable)
+                    .args([
+                        "--exact",
+                        "missing_or_failed_worker_falls_back_to_ssh_and_requires_success",
+                    ])
+                    .env(CHILD, &guest.dir)
+                    .env("EXPECT_SUCCESS", if succeeds { "yes" } else { "no" })
+                    .env("ATTEMPTS", guest.dir.join("attempts"))
+                    .env("PATH", &path_env)
+                    .output()
+                {
+                    Ok(output) => break output,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            && attempts < 20 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("failed to execute {}: {err}", executable.display()),
+                }
+            };
             assert!(
                 output.status.success(),
                 "{} {}",

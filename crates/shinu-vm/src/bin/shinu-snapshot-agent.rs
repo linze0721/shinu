@@ -1436,13 +1436,25 @@ mod tests {
             .unwrap();
         let result = (|| -> std::io::Result<()> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while !root.join("listener").exists() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(std::io::Error::other("protocol fixture startup timed out"));
+            let mut old = loop {
+                match std::os::unix::net::UnixStream::connect(root.join("listener")) {
+                    Ok(stream) => break stream,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(std::io::Error::other(
+                                "protocol fixture startup timed out",
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(err) => return Err(err),
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let mut old = std::os::unix::net::UnixStream::connect(root.join("listener"))?;
+            };
             old.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
             let mut reader = BufReader::new(old.try_clone()?);
             let mut line = String::new();

@@ -14,8 +14,8 @@ pub use shinu_core::{
 pub use shinu_crypto::{auth, sha256_hex, token};
 
 pub use shinu_store::{
-    blocking_references, detach_children, find, find_ckpt, is_referenced, log_chain, quota,
-    reflog_entries, registry, state,
+    CkptRef, MIN_CKPT_PREFIX_LEN, blocking_references, detach_children, find, find_ckpt,
+    find_ckpt_ref, is_referenced, log_chain, quota, reflog_entries, registry, state,
 };
 
 pub use shinu_image::{BaseConfig, ensure_assets, ensure_base, repair_base_resolv};

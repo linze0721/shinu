@@ -19,12 +19,125 @@ pub fn find<'a>(st: &'a state::State, name: &str, project: &str) -> Result<&'a s
     Err(Error::NotFound(name.to_owned()))
 }
 
+/// Minimum length for a checkpoint ID prefix.
+pub const MIN_CKPT_PREFIX_LEN: usize = 8;
+
+/// A validated checkpoint reference: either a full UUID or a canonical
+/// lowercase hyphenated UUID prefix of at least 8 characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CkptRef {
+    Exact(Uuid),
+    Prefix(String),
+}
+
+impl CkptRef {
+    /// Parses either a full UUID or a lowercase hex prefix of at least 8 characters.
+    ///
+    /// Both raw lowercase hex prefixes (e.g. `01234567`, `0123456789ab`) and
+    /// canonical lowercase hyphenated prefixes (e.g. `01234567-89ab`) are
+    /// accepted and normalized into canonical hyphenated prefix form.
+    pub fn parse(raw: &str) -> Result<Self> {
+        if let Ok(id) = Uuid::parse_str(raw) {
+            return Ok(Self::Exact(id));
+        }
+        if raw.len() < MIN_CKPT_PREFIX_LEN {
+            return Err(Error::Invalid(format!(
+                "invalid checkpoint id {raw:?}: expected a full UUID or a lowercase hex prefix of at least {MIN_CKPT_PREFIX_LEN} characters"
+            )));
+        }
+        if raw.len() <= 32 && raw.bytes().all(is_lower_hex) {
+            return Ok(Self::Prefix(hyphenate_hex_prefix(raw)));
+        }
+        if raw.len() < 36 && is_canonical_lower_uuid_prefix(raw) {
+            return Ok(Self::Prefix(raw.to_owned()));
+        }
+        Err(Error::Invalid(format!(
+            "invalid checkpoint id {raw:?}: expected a full UUID or a lowercase hex prefix of at least {MIN_CKPT_PREFIX_LEN} characters"
+        )))
+    }
+}
+
+fn is_lower_hex(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+}
+
+fn is_canonical_lower_uuid_prefix(raw: &str) -> bool {
+    raw.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            is_lower_hex(byte)
+        }
+    })
+}
+
+fn hyphenate_hex_prefix(hex: &str) -> String {
+    let mut out = String::with_capacity(hex.len() + 4);
+    for (index, ch) in hex.chars().enumerate() {
+        if matches!(index, 8 | 12 | 16 | 20) {
+            out.push('-');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn ambiguous_ckpt_error(raw: &str, matches: &[Uuid]) -> Error {
+    const MAX_SHOWN: usize = 5;
+    let mut ids = matches.iter().map(Uuid::to_string).collect::<Vec<_>>();
+    ids.sort();
+    let shown = if ids.len() > MAX_SHOWN {
+        format!(
+            "{} (and {} more)",
+            ids[..MAX_SHOWN].join(", "),
+            ids.len() - MAX_SHOWN
+        )
+    } else {
+        ids.join(", ")
+    };
+    Error::Invalid(format!(
+        "ambiguous checkpoint prefix {raw:?} matches multiple checkpoints ({shown}); provide a longer prefix"
+    ))
+}
+
 /// Same project-scoped lookup rule for commits; see [`find`].
 pub fn find_ckpt<'a>(st: &'a state::State, id: Uuid, project: &str) -> Result<&'a state::Ckpt> {
     st.ckpts
         .iter()
         .find(|ckpt| ckpt.id == id && ckpt.project == project)
         .ok_or_else(|| Error::NotFound(format!("checkpoint not found: {id}")))
+}
+
+/// Resolves a checkpoint by full UUID or lowercase hex prefix within one
+/// project's namespace.
+///
+/// Project filtering happens before ID matching so checkpoints in other
+/// projects remain invisible and return the same `NotFound` error as
+/// nonexistent checkpoints.
+pub fn find_ckpt_ref<'a>(
+    st: &'a state::State,
+    raw: &str,
+    project: &str,
+) -> Result<&'a state::Ckpt> {
+    match CkptRef::parse(raw)? {
+        CkptRef::Exact(id) => find_ckpt(st, id, project),
+        CkptRef::Prefix(prefix) => {
+            let matches = st
+                .ckpts
+                .iter()
+                .filter(|ckpt| ckpt.project == project)
+                .filter(|ckpt| ckpt.id.to_string().starts_with(&prefix))
+                .collect::<Vec<_>>();
+            match matches.as_slice() {
+                [] => Err(Error::NotFound(format!("checkpoint not found: {raw}"))),
+                [only] => Ok(only),
+                many => {
+                    let ids = many.iter().map(|ckpt| ckpt.id).collect::<Vec<_>>();
+                    Err(ambiguous_ckpt_error(raw, &ids))
+                }
+            }
+        }
+    }
 }
 
 /// Returns the commits reachable from a space's head, newest first.
@@ -145,9 +258,13 @@ pub fn detach_children(st: &mut state::State, ckpt: Uuid) -> Vec<String> {
 
 #[cfg(test)]
 mod chain_tests {
-    use super::{blocking_references, detach_children, is_referenced, log_chain, reflog_entries};
+    use super::{
+        CkptRef, blocking_references, detach_children, find_ckpt_ref, is_referenced, log_chain,
+        reflog_entries,
+    };
     use crate::state::{Ckpt, Space, State};
     use chrono::{TimeZone, Utc};
+    use shinu_core::Error;
     use uuid::Uuid;
 
     fn id(value: u128) -> Uuid {
@@ -406,6 +523,113 @@ mod chain_tests {
         assert_eq!(
             is_referenced(&state, target),
             vec!["checked-out".to_owned(), "30000000".to_owned()]
+        );
+    }
+
+    #[test]
+    fn ckpt_ref_parses_full_uuids_and_valid_prefixes() {
+        let full = id(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(
+            CkptRef::parse(&full.to_string()).expect("full uuid"),
+            CkptRef::Exact(full)
+        );
+        assert_eq!(
+            CkptRef::parse("01234567").expect("8-char hex prefix"),
+            CkptRef::Prefix("01234567".to_owned())
+        );
+        assert_eq!(
+            CkptRef::parse("0123456789ab").expect("12-char hex prefix"),
+            CkptRef::Prefix("01234567-89ab".to_owned())
+        );
+        assert_eq!(
+            CkptRef::parse("01234567-89ab").expect("hyphenated prefix"),
+            CkptRef::Prefix("01234567-89ab".to_owned())
+        );
+
+        for bad in [
+            "",
+            "0123456",
+            "0123ABCD",
+            "not-a-uuid",
+            "01234567%",
+            "01234567_",
+            "0123-4567",
+            "01234567--89",
+            "01234567-89ab-cdef-0123-456789abcdef0",
+        ] {
+            assert!(
+                matches!(CkptRef::parse(bad), Err(Error::Invalid(_))),
+                "expected invalid checkpoint ref for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_ckpt_ref_handles_exact_prefix_ambiguity_and_project_isolation() {
+        let first = id(0xabcd_ef01_1111_0000_0000_0000_0000_0001);
+        let second = id(0xabcd_ef01_2222_0000_0000_0000_0000_0002);
+        let unique = id(0xdead_beef_0000_0000_0000_0000_0000_0003);
+        let foreign = id(0xfeed_face_0000_0000_0000_0000_0000_0004);
+        let mut foreign_ckpt = ckpt(foreign, id(51), None);
+        foreign_ckpt.project = "other".to_owned();
+
+        let state = State {
+            spaces: Vec::new(),
+            ckpts: vec![
+                ckpt(first, id(50), None),
+                ckpt(second, id(50), None),
+                ckpt(unique, id(50), None),
+                foreign_ckpt,
+            ],
+            templates: Vec::new(),
+        };
+
+        // Full UUID exact match
+        assert_eq!(
+            find_ckpt_ref(&state, &unique.to_string(), "project")
+                .expect("exact match")
+                .id,
+            unique
+        );
+        // Unique 8-char prefix
+        assert_eq!(
+            find_ckpt_ref(&state, "deadbeef", "project")
+                .expect("unique prefix")
+                .id,
+            unique
+        );
+        // Ambiguous 8-char prefix reports ambiguity and asks for a longer prefix
+        let err = find_ckpt_ref(&state, "abcdef01", "project").expect_err("ambiguous");
+        match err {
+            Error::Invalid(message) => {
+                assert!(message.contains("ambiguous"), "unexpected: {message}");
+                assert!(message.contains(&first.to_string()), "missing first id");
+                assert!(message.contains(&second.to_string()), "missing second id");
+                assert!(message.contains("longer prefix"), "missing hint");
+            }
+            other => panic!("expected Invalid error, got {other:?}"),
+        }
+        // Longer prefix resolves ambiguity (both pure hex and hyphenated)
+        assert_eq!(
+            find_ckpt_ref(&state, "abcdef011111", "project")
+                .expect("disambiguated hex")
+                .id,
+            first
+        );
+        assert_eq!(
+            find_ckpt_ref(&state, "abcdef01-2222", "project")
+                .expect("disambiguated hyphenated")
+                .id,
+            second
+        );
+        // Cross-project prefix returns same NotFound as nonexistent prefix
+        let foreign_err = find_ckpt_ref(&state, "feedface", "project").expect_err("foreign hidden");
+        let missing_err = find_ckpt_ref(&state, "11112222", "project").expect_err("missing");
+        assert!(matches!(foreign_err, Error::NotFound(_)));
+        assert!(matches!(missing_err, Error::NotFound(_)));
+        assert_eq!(
+            foreign_err.to_string().replace("feedface", "<ref>"),
+            missing_err.to_string().replace("11112222", "<ref>")
         );
     }
 }

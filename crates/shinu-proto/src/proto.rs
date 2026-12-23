@@ -38,7 +38,7 @@ pub enum Req {
     },
     Images,
     Fork {
-        ckpt: Uuid,
+        ckpt: String,
         name: String,
         /// Positive lifetime in seconds; omitted or null means no expiry.
         #[serde(default)]
@@ -63,7 +63,7 @@ pub enum Req {
     },
     Checkout {
         space: String,
-        commit: Uuid,
+        commit: String,
     },
     /// Lists only commits reachable from the space's head, like `git log`.
     Log {
@@ -74,12 +74,12 @@ pub enum Req {
     Reflog {
         space: String,
     },
-    /// Compares filesystem trees; `from` and `to` are checkpoint IDs when
-    /// supplied, otherwise the space's current image is compared with HEAD.
+    /// Compares filesystem trees; `from` and `to` are checkpoint IDs or prefixes
+    /// when supplied, otherwise the space's current image is compared with HEAD.
     Diff {
         space: String,
-        from: Option<Uuid>,
-        to: Option<Uuid>,
+        from: Option<String>,
+        to: Option<String>,
         all: bool,
         limit: usize,
     },
@@ -90,7 +90,7 @@ pub enum Req {
     /// With `detach`, space and checkpoint `parent` edges to it are cleared
     /// instead of refusing; space heads, templates, and memory bases still refuse.
     RmCkpt {
-        ckpt: Uuid,
+        ckpt: String,
         #[serde(default)]
         detach: bool,
     },
@@ -162,7 +162,7 @@ pub enum Req {
     /// Creates an immutable project-scoped checkpoint template.
     CreateTemplate {
         name: String,
-        checkpoint: Uuid,
+        checkpoint: String,
     },
     /// Lists immutable checkpoint templates in the authenticated project.
     ListTemplates,

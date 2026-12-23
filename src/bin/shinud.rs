@@ -2478,10 +2478,15 @@ fn create_space(ctx: &Ctx<'_>, project: &str, spec: SpaceSpec) -> shinu::Result<
     }
     result
 }
+fn resolve_ckpt_id(db: &Mutex<Connection>, raw: &str, project: &str) -> shinu::Result<Uuid> {
+    let connection = lock_db(db);
+    Ok(state::resolve_ckpt(&connection, raw, project)?.id)
+}
+
 fn fork_space(
     ctx: &Ctx<'_>,
     project: &str,
-    ckpt: Uuid,
+    ckpt: String,
     name: String,
     ttl_seconds: Option<u64>,
     write_cap_mib: Option<u64>,
@@ -2493,6 +2498,7 @@ fn fork_space(
     }
     let write_cap_mib = ctx.registry.storage.policy.write_cap(write_cap_mib)?;
     let limits = effective_limits(ctx, project)?;
+    let ckpt_id = resolve_ckpt_id(ctx.db, &ckpt, project)?;
     let id = Uuid::new_v4();
     let space_guard = ctx.registry.space_lock(id);
     let _space_guard = space_guard
@@ -2501,7 +2507,7 @@ fn fork_space(
     // The source checkpoint owns the files cloned below. Holding its lock
     // through the authoritative lookup and final state claim prevents
     // rmckpt/gc from unlinking them between validation and materialization.
-    let checkpoint_guard = ctx.registry.checkpoint_lock(ckpt);
+    let checkpoint_guard = ctx.registry.checkpoint_lock(ckpt_id);
     let _checkpoint_guard = checkpoint_guard
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2509,12 +2515,12 @@ fn fork_space(
         let _state_guard = lock_state(ctx.registry);
         let connection = lock_db(ctx.db);
         let state = state::load(&connection)?;
-        let checkpoint = state
-            .ckpts
-            .iter()
-            .find(|checkpoint| checkpoint.id == ckpt && checkpoint.project == project)
-            .cloned()
-            .ok_or_else(|| shinu::Error::NotFound(ckpt.to_string()))?;
+        let checkpoint = shinu::find_ckpt_ref(&state, &ckpt, project)?.clone();
+        if checkpoint.id != ckpt_id {
+            return Err(shinu::Error::NotFound(format!(
+                "checkpoint not found: {ckpt}"
+            )));
+        }
         let checkpoint = checkpoint_for_restore(checkpoint);
         if let Some(base_id) = checkpoint.base {
             let base = state
@@ -2668,26 +2674,23 @@ fn create_template(
     ctx: &Ctx<'_>,
     project: &str,
     name: String,
-    checkpoint: Uuid,
+    checkpoint: String,
 ) -> shinu::Result<Value> {
     state::validate_template_name(&name)?;
     // This lookup only selects the checkpoint lock. The authoritative target
     // and template uniqueness checks happen again under state → DB below.
-    let checkpoint = {
-        let connection = lock_db(ctx.db);
-        state::find_ckpt(&connection, checkpoint, project)?
-            .ok_or_else(|| shinu::Error::NotFound(checkpoint.to_string()))?
-    };
-    let checkpoint_guard = ctx.registry.checkpoint_lock(checkpoint.id);
+    let resolved_id = resolve_ckpt_id(ctx.db, &checkpoint, project)?;
+    let checkpoint_guard = ctx.registry.checkpoint_lock(resolved_id);
     let _checkpoint_guard = checkpoint_guard
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let template = update_state(ctx.db, ctx.registry, |state| {
-        let target = state
-            .ckpts
-            .iter()
-            .find(|candidate| candidate.id == checkpoint.id && candidate.project == project)
-            .ok_or_else(|| shinu::Error::NotFound(checkpoint.id.to_string()))?;
+        let target = shinu::find_ckpt_ref(state, &checkpoint, project)?;
+        if target.id != resolved_id {
+            return Err(shinu::Error::NotFound(format!(
+                "checkpoint not found: {checkpoint}"
+            )));
+        }
         if state
             .templates
             .iter()
@@ -2782,7 +2785,15 @@ fn fork_template(
             .map(|entry| entry.checkpoint)
             .ok_or_else(|| shinu::Error::NotFound(template.clone()))?
     };
-    fork_space(ctx, project, checkpoint, name, ttl_seconds, None, None)
+    fork_space(
+        ctx,
+        project,
+        checkpoint.to_string(),
+        name,
+        ttl_seconds,
+        None,
+        None,
+    )
 }
 
 fn commit_space(
@@ -2953,10 +2964,11 @@ fn checkout_space(
     ctx: &Ctx<'_>,
     project: &str,
     space: String,
-    commit: Uuid,
+    commit: String,
 ) -> shinu::Result<Value> {
     let initial = find_space(ctx.db, &space, project)?;
     let space_id = initial.id;
+    let commit_id = resolve_ckpt_id(ctx.db, &commit, project)?;
     let space_guard = ctx.registry.space_lock(space_id);
     let _space_guard = space_guard
         .lock()
@@ -2964,7 +2976,7 @@ fn checkout_space(
     // The target files remain live through the auto-commit, reflink, memory
     // materialization, and final HEAD update. GC/rmckpt use this same lock
     // before claiming the target row.
-    let checkpoint_guard = ctx.registry.checkpoint_lock(commit);
+    let checkpoint_guard = ctx.registry.checkpoint_lock(commit_id);
     let _checkpoint_guard = checkpoint_guard
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2991,12 +3003,12 @@ fn checkout_space(
                 entry.name
             )));
         }
-        let target = state
-            .ckpts
-            .iter()
-            .find(|checkpoint| checkpoint.id == commit && checkpoint.project == project)
-            .cloned()
-            .ok_or_else(|| shinu::Error::NotFound(commit.to_string()))?;
+        let target = shinu::find_ckpt_ref(&state, &commit, project)?.clone();
+        if target.id != commit_id {
+            return Err(shinu::Error::NotFound(format!(
+                "checkpoint not found: {commit}"
+            )));
+        }
         (
             target,
             entry.head,
@@ -3039,7 +3051,7 @@ fn checkout_space(
         let _ = remove_file_if_missing(&checkpoint_metadata_path(ctx.root, auto_id));
         return Err(error);
     }
-    let short_id = commit.to_string().chars().take(8).collect::<String>();
+    let short_id = commit_id.to_string().chars().take(8).collect::<String>();
     let auto_note = format!("auto before checkout {short_id}");
     let auto_checkpoint = update_state(ctx.db, ctx.registry, |state| {
         let entry = shinu::find(state, &space_name, project)?;
@@ -3177,7 +3189,13 @@ fn remove_space(ctx: &Ctx<'_>, project: &str, name: String) -> shinu::Result<Val
     remove_space_files(ctx.root, id)?;
     Ok(json!({ "removed": resolved_name, "id": id }))
 }
-fn remove_checkpoint(ctx: &Ctx<'_>, project: &str, id: Uuid, detach: bool) -> shinu::Result<Value> {
+fn remove_checkpoint(
+    ctx: &Ctx<'_>,
+    project: &str,
+    ckpt: String,
+    detach: bool,
+) -> shinu::Result<Value> {
+    let id = resolve_ckpt_id(ctx.db, &ckpt, project)?;
     // Serialize the claim with every consumer that can read these files. The
     // row and its references are re-evaluated under state+DB locks, after the
     // checkpoint lock has excluded checkout, fork, GC, and other removals.
@@ -3186,11 +3204,12 @@ fn remove_checkpoint(ctx: &Ctx<'_>, project: &str, id: Uuid, detach: bool) -> sh
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let detached = update_state(ctx.db, ctx.registry, |state| {
-        let checkpoint = state
-            .ckpts
-            .iter()
-            .find(|checkpoint| checkpoint.id == id && checkpoint.project == project)
-            .ok_or_else(|| shinu::Error::NotFound(id.to_string()))?;
+        let checkpoint = shinu::find_ckpt_ref(state, &ckpt, project)?;
+        if checkpoint.id != id {
+            return Err(shinu::Error::NotFound(format!(
+                "checkpoint not found: {ckpt}"
+            )));
+        }
         // Every checkpoint image is an independent reflink, so `parent` edges
         // are lineage only and may be detached. Heads, templates, and memory
         // bases still read these files and always refuse.
@@ -3866,61 +3885,93 @@ fn clear_project_limits(ctx: &Ctx<'_>, project: &str) -> shinu::Result<Value> {
 
 struct DiffSpec {
     space: String,
-    from: Option<Uuid>,
-    to: Option<Uuid>,
+    from: Option<String>,
+    to: Option<String>,
     all: bool,
     limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffTarget {
+    Space(Uuid),
+    Ckpt(Uuid),
+}
+
+/// Resolves `(old, new)` targets for a diff request within `project`.
+///
+/// Precedence rule: when `<source>` matches both an existing space in the
+/// caller's project and a checkpoint prefix, the exact space match wins.
+fn resolve_diff_targets(
+    state: &state::State,
+    project: &str,
+    space: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> shinu::Result<(DiffTarget, DiffTarget)> {
+    match (from, to) {
+        (Some(from), Some(to)) => {
+            let old = shinu::find_ckpt_ref(state, from, project)?.id;
+            let new = shinu::find_ckpt_ref(state, to, project)?.id;
+            Ok((DiffTarget::Ckpt(old), DiffTarget::Ckpt(new)))
+        }
+        (Some(from), None) => {
+            if let Ok(entry) = shinu::find(state, space, project) {
+                let old = shinu::find_ckpt_ref(state, from, project)?.id;
+                Ok((DiffTarget::Ckpt(old), DiffTarget::Space(entry.id)))
+            } else if shinu::CkptRef::parse(space).is_ok() {
+                let old = shinu::find_ckpt_ref(state, space, project)?.id;
+                let new = shinu::find_ckpt_ref(state, from, project)?.id;
+                Ok((DiffTarget::Ckpt(old), DiffTarget::Ckpt(new)))
+            } else {
+                Err(shinu::Error::NotFound(space.to_owned()))
+            }
+        }
+        (None, Some(to)) => {
+            if let Ok(entry) = shinu::find(state, space, project) {
+                let new = shinu::find_ckpt_ref(state, to, project)?.id;
+                Ok((DiffTarget::Space(entry.id), DiffTarget::Ckpt(new)))
+            } else if shinu::CkptRef::parse(space).is_ok() {
+                let old = shinu::find_ckpt_ref(state, space, project)?.id;
+                let new = shinu::find_ckpt_ref(state, to, project)?.id;
+                Ok((DiffTarget::Ckpt(old), DiffTarget::Ckpt(new)))
+            } else {
+                Err(shinu::Error::NotFound(space.to_owned()))
+            }
+        }
+        (None, None) => {
+            let entry = shinu::find(state, space, project)?;
+            let head = entry.head.ok_or_else(|| {
+                shinu::Error::Invalid(format!("space {} has no HEAD checkpoint", entry.name))
+            })?;
+            shinu::find_ckpt(state, head, project)?;
+            Ok((DiffTarget::Ckpt(head), DiffTarget::Space(entry.id)))
+        }
+    }
 }
 
 fn diff_space(ctx: &Ctx<'_>, project: &str, spec: DiffSpec) -> shinu::Result<Value> {
     let state = snapshot(ctx.db, ctx.registry)?;
     let mut temporary_images = Vec::new();
     let result = (|| -> shinu::Result<DiffResult> {
-        let mut checkpoint_image = |id| -> shinu::Result<PathBuf> {
-            let path = copy_checkpoint_image_for_diff(ctx, id)?;
-            temporary_images.push(path.clone());
-            Ok(path)
-        };
-        let (old_image, new_image) = match (spec.from, spec.to) {
-            (Some(from), Some(to)) => {
-                shinu::find_ckpt(&state, from, project)?;
-                shinu::find_ckpt(&state, to, project)?;
-                (checkpoint_image(from)?, checkpoint_image(to)?)
-            }
-            (Some(from), None) => {
-                let space = shinu::find(&state, &spec.space, project)?;
-                shinu::find_ckpt(&state, from, project)?;
-                (
-                    checkpoint_image(from)?,
-                    shinu::space_image(ctx.root, space.id),
-                )
-            }
-            (None, Some(to)) => {
-                if let Ok(from) = spec.space.parse::<Uuid>() {
-                    shinu::find_ckpt(&state, from, project)?;
-                    shinu::find_ckpt(&state, to, project)?;
-                    (checkpoint_image(from)?, checkpoint_image(to)?)
-                } else {
-                    let space = shinu::find(&state, &spec.space, project)?;
-                    shinu::find_ckpt(&state, to, project)?;
-                    (
-                        shinu::space_image(ctx.root, space.id),
-                        checkpoint_image(to)?,
-                    )
+        let mut target_image = |target| -> shinu::Result<PathBuf> {
+            match target {
+                DiffTarget::Space(id) => Ok(shinu::space_image(ctx.root, id)),
+                DiffTarget::Ckpt(id) => {
+                    let path = copy_checkpoint_image_for_diff(ctx, id)?;
+                    temporary_images.push(path.clone());
+                    Ok(path)
                 }
             }
-            (None, None) => {
-                let space = shinu::find(&state, &spec.space, project)?;
-                let head = space.head.ok_or_else(|| {
-                    shinu::Error::Invalid(format!("space {} has no HEAD checkpoint", space.name))
-                })?;
-                shinu::find_ckpt(&state, head, project)?;
-                (
-                    checkpoint_image(head)?,
-                    shinu::space_image(ctx.root, space.id),
-                )
-            }
         };
+        let (old_target, new_target) = resolve_diff_targets(
+            &state,
+            project,
+            &spec.space,
+            spec.from.as_deref(),
+            spec.to.as_deref(),
+        )?;
+        let old_image = target_image(old_target)?;
+        let new_image = target_image(new_target)?;
         let limit = spec.limit.min(MAX_DIFF_LIMIT);
         diff_images(
             &old_image,
@@ -4875,10 +4926,11 @@ fn diff_request(path: &str, space: String) -> shinu::Result<Req> {
     })
 }
 
-fn parse_diff_commit(key: &str, value: &str) -> shinu::Result<Uuid> {
-    Uuid::parse_str(value).map_err(|error| {
+fn parse_diff_commit(key: &str, value: &str) -> shinu::Result<String> {
+    shinu::CkptRef::parse(value).map_err(|error| {
         shinu::Error::Invalid(format!("diff query {key} is not a commit id: {error}"))
-    })
+    })?;
+    Ok(value.to_owned())
 }
 
 fn method_allowed(endpoint: &Endpoint, method: &str) -> bool {
@@ -5131,7 +5183,8 @@ fn commit_request(body: &[u8], space: String) -> shinu::Result<Req> {
     })
 }
 
-fn fork_request(body: &[u8], ckpt: Uuid) -> shinu::Result<Req> {
+fn fork_request(body: &[u8], ckpt: String) -> shinu::Result<Req> {
+    shinu::CkptRef::parse(&ckpt)?;
     let value = parse_body(body)?;
     Ok(Req::Fork {
         ckpt,
@@ -5145,8 +5198,8 @@ fn template_create_request(body: &[u8]) -> shinu::Result<Req> {
     let value = parse_body(body)?;
     let name = value_string(&value, "name")?;
     state::validate_template_name(&name)?;
-    let checkpoint = Uuid::parse_str(&value_string(&value, "checkpoint")?)
-        .map_err(|error| shinu::Error::Invalid(format!("invalid checkpoint id: {error}")))?;
+    let checkpoint = value_string(&value, "checkpoint")?;
+    shinu::CkptRef::parse(&checkpoint)?;
     Ok(Req::CreateTemplate { name, checkpoint })
 }
 
@@ -5180,7 +5233,8 @@ fn gc_request(body: &[u8]) -> shinu::Result<Req> {
 
 /// An empty body keeps the refusing delete; `{"detach":true}` opts into
 /// clearing lineage-only `parent` edges instead.
-fn rmckpt_request(body: &[u8], ckpt: Uuid) -> shinu::Result<Req> {
+fn rmckpt_request(body: &[u8], ckpt: String) -> shinu::Result<Req> {
+    shinu::CkptRef::parse(&ckpt)?;
     if body.is_empty() {
         return Ok(Req::RmCkpt {
             ckpt,
@@ -5252,34 +5306,14 @@ fn request_for(
         Endpoint::Log(space) => Ok((Req::Log { space }, 200)),
         Endpoint::Reflog(space) => Ok((Req::Reflog { space }, 200)),
         Endpoint::Diff(space) => Ok((diff_request("", space)?, 200)),
-        Endpoint::Checkout(space) => Ok((
-            Req::Checkout {
-                space,
-                commit: Uuid::parse_str(&body_string(body, "commit")?).map_err(|error| {
-                    shinu::Error::Invalid(format!("invalid commit id: {error}"))
-                })?,
-            },
-            200,
-        )),
-        Endpoint::Fork(commit) => Ok((
-            fork_request(
-                body,
-                Uuid::parse_str(&commit).map_err(|error| {
-                    shinu::Error::Invalid(format!("invalid commit id: {error}"))
-                })?,
-            )?,
-            201,
-        )),
+        Endpoint::Checkout(space) => {
+            let commit = body_string(body, "commit")?;
+            shinu::CkptRef::parse(&commit)?;
+            Ok((Req::Checkout { space, commit }, 200))
+        }
+        Endpoint::Fork(commit) => Ok((fork_request(body, commit)?, 201)),
         Endpoint::Lease(space) => Ok((lease_request(body, space)?, 200)),
-        Endpoint::RmCkpt(commit) => Ok((
-            rmckpt_request(
-                body,
-                Uuid::parse_str(&commit).map_err(|error| {
-                    shinu::Error::Invalid(format!("invalid commit id: {error}"))
-                })?,
-            )?,
-            200,
-        )),
+        Endpoint::RmCkpt(commit) => Ok((rmckpt_request(body, commit)?, 200)),
         Endpoint::Gc => Ok((gc_request(body)?, 200)),
         Endpoint::Exec(space) => Ok((exec_request(body, space)?, 200)),
         _ => Err(shinu::Error::Invalid("endpoint is not an API route".into())),
@@ -8153,7 +8187,7 @@ mod tests {
             let value = handle(
                 &ctx,
                 Req::Fork {
-                    ckpt: checkpoint.id,
+                    ckpt: checkpoint.id.to_string(),
                     name: name.into(),
                     ttl_seconds: None,
                     write_cap_mib: explicit,
@@ -8326,7 +8360,7 @@ mod tests {
         ] {
             let body = serde_json::to_vec(&json!({"name":"world","readiness":readiness})).unwrap();
             assert!(super::new_request(&body).is_err());
-            assert!(super::fork_request(&body, checkpoint).is_err());
+            assert!(super::fork_request(&body, checkpoint.to_string()).is_err());
             assert!(super::resize_request(&body, "world".into()).is_err());
         }
     }
@@ -8402,7 +8436,7 @@ mod tests {
             ("overridden", Some(overridden.clone()), overridden),
         ] {
             let request = Req::Fork {
-                ckpt: checkpoint.id,
+                ckpt: checkpoint.id.to_string(),
                 name: name.into(),
                 ttl_seconds: None,
                 write_cap_mib: None,
@@ -8459,7 +8493,7 @@ mod tests {
             let hidden = handle(
                 &ctx,
                 Req::Fork {
-                    ckpt: checkpoint.id,
+                    ckpt: checkpoint.id.to_string(),
                     name: "hidden".into(),
                     ttl_seconds: None,
                     write_cap_mib: None,
@@ -8471,7 +8505,7 @@ mod tests {
             let forked = handle(
                 &ctx,
                 Req::Fork {
-                    ckpt: checkpoint.id,
+                    ckpt: checkpoint.id.to_string(),
                     name: "forked".into(),
                     ttl_seconds: Some(60),
                     write_cap_mib: None,
@@ -8533,7 +8567,7 @@ mod tests {
             &ctx,
             Req::CreateTemplate {
                 name: "retained".into(),
-                checkpoint: checkpoint.id,
+                checkpoint: checkpoint.id.to_string(),
             },
             "project-a",
         )
@@ -8583,7 +8617,7 @@ mod tests {
         handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: checkpoint.id,
+                ckpt: checkpoint.id.to_string(),
                 detach: false,
             },
             "project-a",
@@ -8637,7 +8671,7 @@ mod tests {
             let result = handle(
                 &ctx,
                 Req::Fork {
-                    ckpt: checkpoint.id,
+                    ckpt: checkpoint.id.to_string(),
                     name: "legacy".into(),
                     ttl_seconds: None,
                     write_cap_mib: None,
@@ -10131,7 +10165,7 @@ esac
         assert!(matches!(
             request,
             Req::CreateTemplate { name, checkpoint: actual }
-                if name == "release" && actual == checkpoint
+                if name == "release" && actual == checkpoint.to_string()
         ));
 
         let (request, status) = super::request_for(
@@ -10234,7 +10268,9 @@ esac
                 to: Some(actual_second),
                 all: true,
                 limit: 12,
-            } if space == "demo" && actual_first == first && actual_second == second
+            } if space == "demo"
+                && actual_first == first.to_string()
+                && actual_second == second.to_string()
         ));
     }
 
@@ -11222,7 +11258,7 @@ esac
             &ctx,
             Req::Checkout {
                 space: "running".into(),
-                commit: ckpt_id,
+                commit: ckpt_id.to_string(),
             },
             project,
         );
@@ -11299,7 +11335,7 @@ esac
             &ctx,
             Req::Checkout {
                 space: "expired".into(),
-                commit: target_id,
+                commit: target_id.to_string(),
             },
             project,
         );
@@ -11491,7 +11527,7 @@ esac
             &ctx,
             Req::CreateTemplate {
                 name: "template-next".into(),
-                checkpoint: checkpoint_id,
+                checkpoint: checkpoint_id.to_string(),
             },
             project,
         );
@@ -11587,7 +11623,7 @@ esac
             &ctx,
             Req::CreateTemplate {
                 name: "release".into(),
-                checkpoint: checkpoint_id,
+                checkpoint: checkpoint_id.to_string(),
             },
             project,
         )
@@ -11599,7 +11635,7 @@ esac
             &ctx,
             Req::CreateTemplate {
                 name: "release".into(),
-                checkpoint: checkpoint_id,
+                checkpoint: checkpoint_id.to_string(),
             },
             project,
         );
@@ -11611,7 +11647,7 @@ esac
             &ctx,
             Req::CreateTemplate {
                 name: "Release".into(),
-                checkpoint: checkpoint_id,
+                checkpoint: checkpoint_id.to_string(),
             },
             project,
         );
@@ -11621,7 +11657,7 @@ esac
             &ctx,
             Req::CreateTemplate {
                 name: "foreign".into(),
-                checkpoint: checkpoint_id,
+                checkpoint: checkpoint_id.to_string(),
             },
             foreign_project,
         );
@@ -11632,7 +11668,7 @@ esac
             &ctx,
             Req::CreateTemplate {
                 name: "release".into(),
-                checkpoint: foreign_checkpoint_id,
+                checkpoint: foreign_checkpoint_id.to_string(),
             },
             foreign_project,
         )
@@ -11673,7 +11709,7 @@ esac
         let refused = handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: checkpoint_id,
+                ckpt: checkpoint_id.to_string(),
                 detach: false,
             },
             project,
@@ -11700,7 +11736,7 @@ esac
         handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: checkpoint_id,
+                ckpt: checkpoint_id.to_string(),
                 detach: false,
             },
             project,
@@ -11764,7 +11800,7 @@ esac
         let result = handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: checkpoint_id,
+                ckpt: checkpoint_id.to_string(),
                 detach: false,
             },
             project,
@@ -11860,7 +11896,7 @@ esac
         let removed = handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: target,
+                ckpt: target.to_string(),
                 detach: true,
             },
             project,
@@ -11951,7 +11987,7 @@ esac
             let result = handle(
                 &ctx,
                 Req::RmCkpt {
-                    ckpt: target,
+                    ckpt: target.to_string(),
                     detach: true,
                 },
                 "project-a",
@@ -11998,7 +12034,7 @@ esac
         let result = handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: target,
+                ckpt: target.to_string(),
                 detach: false,
             },
             "project-a",
@@ -12036,7 +12072,7 @@ esac
             let (request, status) = parse(body).expect("valid rmckpt body");
             assert_eq!(status, 200);
             assert!(
-                matches!(request, Req::RmCkpt { ckpt, detach } if ckpt == checkpoint && detach == expected)
+                matches!(request, Req::RmCkpt { ckpt, detach } if ckpt == checkpoint.to_string() && detach == expected)
             );
         }
         for body in [
@@ -12086,7 +12122,7 @@ esac
         let result = handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: checkpoint_id,
+                ckpt: checkpoint_id.to_string(),
                 detach: false,
             },
             "project-a",
@@ -12099,7 +12135,7 @@ esac
         let detached = handle(
             &ctx,
             Req::RmCkpt {
-                ckpt: checkpoint_id,
+                ckpt: checkpoint_id.to_string(),
                 detach: true,
             },
             "project-a",
@@ -12959,5 +12995,439 @@ esac
         let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn request_parsers_accept_prefixes_and_reject_invalid_checkpoint_refs() {
+        let (req, status) = super::request_for(
+            super::Endpoint::Checkout("web".into()),
+            "POST",
+            br#"{"commit":"deadbeef"}"#,
+            None,
+            None,
+        )
+        .expect("checkout prefix");
+        assert_eq!(status, 200);
+        assert!(matches!(
+            req,
+            Req::Checkout { space, commit } if space == "web" && commit == "deadbeef"
+        ));
+
+        let (req, status) = super::request_for(
+            super::Endpoint::Fork("deadbeef".into()),
+            "POST",
+            br#"{"name":"branch"}"#,
+            None,
+            None,
+        )
+        .expect("fork prefix");
+        assert_eq!(status, 201);
+        assert!(matches!(
+            req,
+            Req::Fork { ckpt, name, .. } if ckpt == "deadbeef" && name == "branch"
+        ));
+
+        let (req, status) = super::request_for(
+            super::Endpoint::RmCkpt("deadbeef".into()),
+            "DELETE",
+            &[],
+            None,
+            None,
+        )
+        .expect("rmckpt prefix");
+        assert_eq!(status, 200);
+        assert!(matches!(
+            req,
+            Req::RmCkpt { ckpt, detach: false } if ckpt == "deadbeef"
+        ));
+
+        let (req, status) = super::request_for(
+            super::Endpoint::Templates,
+            "POST",
+            br#"{"name":"baseline","checkpoint":"deadbeef"}"#,
+            None,
+            None,
+        )
+        .expect("template create prefix");
+        assert_eq!(status, 201);
+        assert!(matches!(
+            req,
+            Req::CreateTemplate { name, checkpoint }
+                if name == "baseline" && checkpoint == "deadbeef"
+        ));
+
+        let diff = super::diff_request(
+            "/v1/spaces/deadbeef/diff?from=cafebabe&limit=10",
+            "deadbeef".to_owned(),
+        )
+        .expect("diff prefix");
+        assert!(matches!(
+            diff,
+            Req::Diff {
+                space,
+                from: Some(from),
+                to: None,
+                all: false,
+                limit: 10,
+            } if space == "deadbeef" && from == "cafebabe"
+        ));
+
+        for bad in ["short", "1234567", "DEADBEEF", "not-a-uuid"] {
+            assert!(
+                super::request_for(
+                    super::Endpoint::Checkout("web".into()),
+                    "POST",
+                    format!(r#"{{"commit":"{bad}"}}"#).as_bytes(),
+                    None,
+                    None,
+                )
+                .is_err(),
+                "checkout accepted {bad:?}"
+            );
+            assert!(
+                super::request_for(
+                    super::Endpoint::Fork(bad.into()),
+                    "POST",
+                    br#"{"name":"branch"}"#,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "fork accepted {bad:?}"
+            );
+            assert!(
+                super::request_for(
+                    super::Endpoint::RmCkpt(bad.into()),
+                    "DELETE",
+                    &[],
+                    None,
+                    None,
+                )
+                .is_err(),
+                "rmckpt accepted {bad:?}"
+            );
+            assert!(
+                super::request_for(
+                    super::Endpoint::Templates,
+                    "POST",
+                    format!(r#"{{"name":"baseline","checkpoint":"{bad}"}}"#).as_bytes(),
+                    None,
+                    None,
+                )
+                .is_err(),
+                "template create accepted {bad:?}"
+            );
+            assert!(
+                super::diff_request(&format!("/v1/spaces/web/diff?from={bad}"), "web".to_owned(),)
+                    .is_err(),
+                "diff accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_handlers_resolve_prefixes_reject_ambiguity_and_isolate_projects() {
+        let root = test_root("prefix-handlers");
+        let space_a = Uuid::from_u128(0x0001_0000_0000_0000_0000_0000_0000_0001);
+        let space_b = Uuid::from_u128(0x0002_0000_0000_0000_0000_0000_0000_0002);
+        let unique = Uuid::from_u128(0xdead_beef_0000_0000_0000_0000_0000_0001);
+        let ambig_a = Uuid::from_u128(0xabcd_ef01_1111_0000_0000_0000_0000_0002);
+        let ambig_b = Uuid::from_u128(0xabcd_ef01_2222_0000_0000_0000_0000_0003);
+        let foreign = Uuid::from_u128(0xfeed_face_0000_0000_0000_0000_0000_0004);
+        let now = Utc::now();
+
+        let make_ckpt = |id: Uuid, space: Uuid, project: &str| Ckpt {
+            id,
+            space,
+            project: project.to_owned(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            vcpus: Some(2),
+            mem_mib: Some(512),
+            disk_mib: Some(1024),
+            note: "snap".to_owned(),
+            created_at: now,
+            snapshot_version: None,
+            readiness: None,
+        };
+        let unique_ckpt = make_ckpt(unique, space_a, "project-a");
+        store_state(
+            &root,
+            &State {
+                spaces: vec![Space {
+                    id: space_a,
+                    name: "web".to_owned(),
+                    project: "project-a".to_owned(),
+                    image: Image::Void,
+                    parent: None,
+                    head: None,
+                    vcpus: Some(2),
+                    mem_mib: Some(512),
+                    disk_mib: Some(1024),
+                    network: None,
+                    expires_at: None,
+                    created_at: now,
+                    write_cap_mib: 0,
+                    stopped_reason: None,
+                    readiness: None,
+                }],
+                ckpts: vec![
+                    unique_ckpt.clone(),
+                    make_ckpt(ambig_a, space_a, "project-a"),
+                    make_ckpt(ambig_b, space_a, "project-a"),
+                    make_ckpt(foreign, space_b, "project-b"),
+                ],
+                templates: Vec::new(),
+            },
+        );
+        std::fs::create_dir_all(root.join("ckpts")).unwrap();
+        retained_checkpoint_fixture(&root, &unique_ckpt);
+        for id in [ambig_a, ambig_b, foreign] {
+            std::fs::write(shinu::ckpt_image(&root, id), b"ckpt").unwrap();
+        }
+
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+
+        // Template create with 8-char prefix resolves to concrete UUID
+        let created = handle(
+            &ctx,
+            Req::CreateTemplate {
+                name: "baseline".into(),
+                checkpoint: "deadbeef".into(),
+            },
+            "project-a",
+        )
+        .expect("template create with prefix");
+        assert_eq!(created["checkpoint"], unique.to_string());
+
+        // Ambiguous prefix returns Invalid listing both matches
+        let err = handle(
+            &ctx,
+            Req::CreateTemplate {
+                name: "ambig".into(),
+                checkpoint: "abcdef01".into(),
+            },
+            "project-a",
+        )
+        .expect_err("ambiguous template create");
+        assert!(matches!(err, shinu::Error::Invalid(_)));
+        assert!(err.to_string().contains("ambiguous"));
+        assert!(err.to_string().contains(&ambig_a.to_string()));
+        assert!(err.to_string().contains(&ambig_b.to_string()));
+        assert!(err.to_string().contains("longer prefix"));
+
+        // Cross-project prefix returns same NotFound as nonexistent prefix
+        let foreign_err = handle(
+            &ctx,
+            Req::CreateTemplate {
+                name: "foreign".into(),
+                checkpoint: "feedface".into(),
+            },
+            "project-a",
+        )
+        .expect_err("foreign prefix hidden");
+        let missing_err = handle(
+            &ctx,
+            Req::CreateTemplate {
+                name: "missing".into(),
+                checkpoint: "11112222".into(),
+            },
+            "project-a",
+        )
+        .expect_err("missing prefix");
+        assert!(matches!(foreign_err, shinu::Error::NotFound(_)));
+        assert!(matches!(missing_err, shinu::Error::NotFound(_)));
+        assert_eq!(
+            foreign_err.to_string().replace("feedface", "<ref>"),
+            missing_err.to_string().replace("11112222", "<ref>")
+        );
+
+        // Fork with 8-char prefix resolves to concrete UUID
+        let forked = handle(
+            &ctx,
+            Req::Fork {
+                ckpt: "deadbeef".into(),
+                name: "branch".into(),
+                ttl_seconds: None,
+                write_cap_mib: None,
+                readiness: None,
+            },
+            "project-a",
+        )
+        .expect("fork with prefix");
+        assert_eq!(forked["parent"], unique.to_string());
+        assert_eq!(forked["head"], unique.to_string());
+
+        // RmCkpt with ambiguous prefix fails with Invalid, longer prefix removes exact checkpoint
+        let ambig_rm = handle(
+            &ctx,
+            Req::RmCkpt {
+                ckpt: "abcdef01".into(),
+                detach: false,
+            },
+            "project-a",
+        )
+        .expect_err("ambiguous rmckpt");
+        assert!(matches!(ambig_rm, shinu::Error::Invalid(_)));
+
+        let removed = handle(
+            &ctx,
+            Req::RmCkpt {
+                ckpt: "abcdef01-1111".into(),
+                detach: false,
+            },
+            "project-a",
+        )
+        .expect("rmckpt with disambiguated prefix");
+        assert_eq!(removed["removed"], ambig_a.to_string());
+
+        // Checkout with foreign prefix returns NotFound, ambiguous/short/etc. handled properly
+        let foreign_checkout = handle(
+            &ctx,
+            Req::Checkout {
+                space: "web".into(),
+                commit: "feedface".into(),
+            },
+            "project-a",
+        )
+        .expect_err("foreign checkout hidden");
+        assert!(matches!(foreign_checkout, shinu::Error::NotFound(_)));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_diff_targets_disambiguates_spaces_and_checkpoint_prefixes() {
+        let web_id = Uuid::from_u128(0x0001_0000_0000_0000_0000_0000_0000_0001);
+        let colliding_space_id = Uuid::from_u128(0x0002_0000_0000_0000_0000_0000_0000_0002);
+        let ckpt_one = Uuid::from_u128(0xdead_beef_0000_0000_0000_0000_0000_0001);
+        let ckpt_two = Uuid::from_u128(0xcafe_babe_0000_0000_0000_0000_0000_0002);
+        let ambig_a = Uuid::from_u128(0xabcd_ef01_1111_0000_0000_0000_0000_0003);
+        let ambig_b = Uuid::from_u128(0xabcd_ef01_2222_0000_0000_0000_0000_0004);
+        let foreign = Uuid::from_u128(0xfeed_face_0000_0000_0000_0000_0000_0005);
+        let now = Utc::now();
+
+        let make_space = |id: Uuid, name: &str, head: Option<Uuid>| Space {
+            id,
+            name: name.to_owned(),
+            project: "project-a".to_owned(),
+            image: Image::Void,
+            parent: None,
+            head,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            network: None,
+            expires_at: None,
+            created_at: now,
+            write_cap_mib: 0,
+            stopped_reason: None,
+            readiness: None,
+        };
+        let make_ckpt = |id: Uuid, project: &str| Ckpt {
+            id,
+            space: web_id,
+            project: project.to_owned(),
+            parent: None,
+            auto: false,
+            full: false,
+            base: None,
+            vcpus: None,
+            mem_mib: None,
+            disk_mib: None,
+            note: "snap".to_owned(),
+            created_at: now,
+            snapshot_version: None,
+            readiness: None,
+        };
+
+        let state = State {
+            spaces: vec![
+                make_space(web_id, "web", Some(ckpt_one)),
+                // Space literally named "deadbeef" colliding with ckpt_one's 8-char prefix
+                make_space(colliding_space_id, "deadbeef", Some(ckpt_two)),
+            ],
+            ckpts: vec![
+                make_ckpt(ckpt_one, "project-a"),
+                make_ckpt(ckpt_two, "project-a"),
+                make_ckpt(ambig_a, "project-a"),
+                make_ckpt(ambig_b, "project-a"),
+                make_ckpt(foreign, "project-b"),
+            ],
+            templates: Vec::new(),
+        };
+
+        // <space> vs HEAD
+        assert_eq!(
+            super::resolve_diff_targets(&state, "project-a", "web", None, None).unwrap(),
+            (
+                super::DiffTarget::Ckpt(ckpt_one),
+                super::DiffTarget::Space(web_id)
+            )
+        );
+        // <space> <short> compares checkpoint against space
+        assert_eq!(
+            super::resolve_diff_targets(&state, "project-a", "web", Some("cafebabe"), None)
+                .unwrap(),
+            (
+                super::DiffTarget::Ckpt(ckpt_two),
+                super::DiffTarget::Space(web_id)
+            )
+        );
+        // <short1> <short2> compares two checkpoints directly (old = short1, new = short2)
+        assert_eq!(
+            super::resolve_diff_targets(
+                &state,
+                "project-a",
+                "cafebabe",
+                Some("abcdef01-1111"),
+                None,
+            )
+            .unwrap(),
+            (
+                super::DiffTarget::Ckpt(ckpt_two),
+                super::DiffTarget::Ckpt(ambig_a)
+            )
+        );
+        // Exact space name match takes precedence over matching checkpoint prefix
+        assert_eq!(
+            super::resolve_diff_targets(&state, "project-a", "deadbeef", Some("cafebabe"), None)
+                .unwrap(),
+            (
+                super::DiffTarget::Ckpt(ckpt_two),
+                super::DiffTarget::Space(colliding_space_id)
+            )
+        );
+        // Explicit from & to query params always compare two checkpoints even if space matches
+        assert_eq!(
+            super::resolve_diff_targets(
+                &state,
+                "project-a",
+                "deadbeef",
+                Some("deadbeef"),
+                Some("cafebabe"),
+            )
+            .unwrap(),
+            (
+                super::DiffTarget::Ckpt(ckpt_one),
+                super::DiffTarget::Ckpt(ckpt_two)
+            )
+        );
+        // Ambiguous source prefix returns Invalid
+        let err =
+            super::resolve_diff_targets(&state, "project-a", "abcdef01", Some("cafebabe"), None)
+                .unwrap_err();
+        assert!(matches!(err, shinu::Error::Invalid(_)));
+        assert!(err.to_string().contains("ambiguous"));
+        // Cross-project prefix returns NotFound
+        let err =
+            super::resolve_diff_targets(&state, "project-a", "feedface", Some("cafebabe"), None)
+                .unwrap_err();
+        assert!(matches!(err, shinu::Error::NotFound(_)));
     }
 }

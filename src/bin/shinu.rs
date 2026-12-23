@@ -12,10 +12,6 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -506,7 +502,7 @@ fn proxy_vnc_connection(client: &Client, space: &str, mut local: TcpStream) -> R
         "/v1/spaces/{}/vnc",
         shinu_client::encode_path_segment(space)
     );
-    let (mut remote, head) = client.open_raw_request("GET", &path).map_err(|error| {
+    let (remote, head) = client.open_raw_request("GET", &path).map_err(|error| {
         let message = error.to_string();
         if message == "HTTP response ended before the response headers" {
             "HTTP response ended before the VNC headers".to_owned()
@@ -521,59 +517,13 @@ fn proxy_vnc_connection(client: &Client, space: &str, mut local: TcpStream) -> R
         return Err(shinu_client::Error::http(head.status, body).to_string());
     }
 
-    let mut client_reader = local
+    let client_reader = local
         .try_clone()
         .map_err(|error| format!("could not clone VNC client stream: {error}"))?;
-    let mut remote_writer = remote
+    let remote_writer = remote
         .try_clone()
         .map_err(|error| format!("could not clone VNC endpoint stream: {error}"))?;
-    let stop_client_reader = Arc::new(AtomicBool::new(false));
-    let stop_client_reader_thread = Arc::clone(&stop_client_reader);
-    let client_thread = thread::spawn(move || {
-        // Do not half-close either socket: Firecracker's vsock multiplexer treats that as closing both directions.
-        if client_reader
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .is_err()
-        {
-            return;
-        }
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            match client_reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if remote_writer.write_all(&buffer[..count]).is_err() {
-                        break;
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    if stop_client_reader_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        match remote.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                if local.write_all(&buffer[..count]).is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    stop_client_reader.store(true, Ordering::Release);
-    let _ = client_thread.join();
+    shinu::bridge_vnc_streams(&mut local, client_reader, remote, remote_writer);
     Ok(())
 }
 struct UploadSource {

@@ -6157,58 +6157,10 @@ fn respond_vnc_start(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn stream_vnc(stream: &mut TcpStream, mut vsock: UnixStream) -> shinu::Result<()> {
-    let mut client_to_guest = stream.try_clone()?;
-    let mut guest_writer = vsock.try_clone()?;
-    let stop_client_reader = Arc::new(AtomicBool::new(false));
-    let stop_client_reader_thread = Arc::clone(&stop_client_reader);
-    let client_reader = thread::spawn(move || {
-        // A timeout lets the copy stop after the guest closes without
-        // half-closing either socket, which Firecracker's multiplexer cannot
-        // represent without tearing down the opposite direction.
-        if client_to_guest
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .is_err()
-        {
-            return;
-        }
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            match client_to_guest.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if guest_writer.write_all(&buffer[..count]).is_err() {
-                        break;
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    if stop_client_reader_thread.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        match vsock.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                if stream.write_all(&buffer[..count]).is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    stop_client_reader.store(true, Ordering::Release);
-    let _ = client_reader.join();
+fn stream_vnc(stream: &mut TcpStream, vsock: UnixStream) -> shinu::Result<()> {
+    let client_to_guest = stream.try_clone()?;
+    let guest_writer = vsock.try_clone()?;
+    shinu::bridge_vnc_streams(stream, client_to_guest, vsock, guest_writer);
     Ok(())
 }
 

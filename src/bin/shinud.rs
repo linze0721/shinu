@@ -63,6 +63,33 @@ const LEASE_GRACE_DEFAULT_SECS: u64 = 300;
 const DIFF_TMP_DIR: &str = "diff-tmp";
 const TEMPLATE_PROJECT_CAP: usize = 256;
 const TEMPLATE_GLOBAL_CAP: usize = 2048;
+const API_USAGE_FLUSH_EVERY: Duration = Duration::from_secs(5);
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn siginterrupt(sig: i32, flag: i32) -> i32;
+}
+
+extern "C" fn handle_shutdown_signal(_sig: i32) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_shutdown_handlers() {
+    // SAFETY: `handle_shutdown_signal` only performs a lock-free atomic store,
+    // which is async-signal-safe. Clearing `SA_RESTART` via `siginterrupt`
+    // lets `listener.accept()` wake with `EINTR` so main can flush buffered
+    // usage counts before exiting.
+    unsafe {
+        let _ = signal(SIGINT, handle_shutdown_signal);
+        let _ = siginterrupt(SIGINT, 1);
+        let _ = signal(SIGTERM, handle_shutdown_signal);
+        let _ = siginterrupt(SIGTERM, 1);
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "shinud")]
@@ -115,6 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "127.0.0.1:7878".to_owned());
     let listener = TcpListener::bind(&listen)?;
+    install_shutdown_handlers();
     let root = Arc::new(root);
     let db = Arc::new(Mutex::new(connection));
     let vm_cfg = Arc::new(vm_cfg);
@@ -123,6 +151,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rate = Arc::new(rate);
     let register_rate = Arc::new(register_rate);
     let admin_token = Arc::new(admin_token);
+    let api_usage = Arc::new(ApiUsageBuffer::new());
+    let _api_usage_flusher = ApiUsageFlusher::spawn(
+        Arc::clone(&db),
+        Arc::clone(&api_usage),
+        API_USAGE_FLUSH_EVERY,
+    );
     let mut registry = Registry::new();
     registry.storage.policy = quota::StoragePolicy::from_env()?;
     let registry = Arc::new(registry);
@@ -205,7 +239,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    loop {
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let timeout_setup = stream
@@ -224,6 +258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let connection_register_rate = Arc::clone(&register_rate);
                 let connection_registry = Arc::clone(&registry);
                 let connection_admin_token = Arc::clone(&admin_token);
+                let connection_api_usage = Arc::clone(&api_usage);
                 let connection_jobs = Arc::clone(&jobs);
                 thread::spawn(move || {
                     let ctx = Ctx {
@@ -235,6 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         rate: connection_rate.as_ref(),
                         register_rate: connection_register_rate.as_ref(),
                         registry: connection_registry.as_ref(),
+                        api_usage: connection_api_usage,
                         jobs: Some(connection_jobs),
                         admin_token: connection_admin_token.as_deref(),
                     };
@@ -243,7 +279,127 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    break;
+                }
+            }
             Err(error) => eprintln!("accept: {error}"),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ApiUsageBuffer {
+    counts: Mutex<HashMap<String, i64>>,
+}
+
+impl ApiUsageBuffer {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&self, project: &str) {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = counts.get_mut(project) {
+            *count = count.saturating_add(1);
+        } else {
+            counts.insert(project.to_owned(), 1);
+        }
+    }
+
+    fn flush(&self, db: &Mutex<Connection>) -> shinu::Result<()> {
+        let drained = {
+            let mut counts = self
+                .counts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if counts.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *counts)
+        };
+        let events: Vec<state::UsageEvent<'_>> = drained
+            .iter()
+            .filter(|(_, amount)| **amount > 0)
+            .map(|(project, amount)| state::UsageEvent {
+                project: project.as_str(),
+                kind: "api_call",
+                space: None,
+                amount: *amount,
+            })
+            .collect();
+        let write_result = {
+            let connection = lock_db(db);
+            state::record_usage_batch(&connection, &events)
+        };
+        if let Err(error) = write_result {
+            let mut counts = self
+                .counts
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for (project, amount) in drained {
+                if let Some(existing) = counts.get_mut(&project) {
+                    *existing = existing.saturating_add(amount);
+                } else {
+                    counts.insert(project, amount);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+struct ApiUsageFlusher {
+    db: Arc<Mutex<Connection>>,
+    api_usage: Arc<ApiUsageBuffer>,
+    stop_tx: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ApiUsageFlusher {
+    fn spawn(
+        db: Arc<Mutex<Connection>>,
+        api_usage: Arc<ApiUsageBuffer>,
+        interval: Duration,
+    ) -> Self {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let worker_db = Arc::clone(&db);
+        let worker_usage = Arc::clone(&api_usage);
+        let worker = thread::spawn(move || {
+            loop {
+                match stop_rx.recv_timeout(interval) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(error) = worker_usage.flush(&worker_db) {
+                            eprintln!("api usage flush: {error}");
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            db,
+            api_usage,
+            stop_tx: Some(stop_tx),
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Drop for ApiUsageFlusher {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Err(error) = self.api_usage.flush(&self.db) {
+            eprintln!("api usage shutdown flush: {error}");
         }
     }
 }
@@ -257,6 +413,7 @@ struct Ctx<'a> {
     rate: &'a RateLimiter,
     register_rate: &'a RegistrationLimiter,
     registry: &'a Registry,
+    api_usage: Arc<ApiUsageBuffer>,
     jobs: Option<Arc<JobRuntime>>,
     admin_token: Option<&'a str>,
 }
@@ -1772,33 +1929,34 @@ fn record_sweep_usage(
     let _state_guard = lock_state(registry);
     let connection = lock_db(db);
     let state = state::load(&connection)?;
-    for (id, project, disk_mib, running) in samples {
-        if !state
-            .spaces
-            .iter()
-            .any(|space| space.id == id && space.project == project)
-        {
+    let active: HashSet<(Uuid, &str)> = state
+        .spaces
+        .iter()
+        .map(|space| (space.id, space.project.as_str()))
+        .collect();
+    let mut events = Vec::with_capacity(samples.len() * 2);
+    for (id, project, disk_mib, running) in &samples {
+        if !active.contains(&(*id, project.as_str())) {
             continue;
         }
         // `disk_mib_hour` stores one MiB snapshot per sweep, not a duration;
         // later pricing can multiply the sum by the 30-second sample period.
-        state::record_usage(
-            &connection,
-            &project,
-            "disk_mib_hour",
-            Some(id),
-            i64::try_from(disk_mib).unwrap_or(i64::MAX),
-        )?;
-        if running {
-            state::record_usage(
-                &connection,
-                &project,
-                "vm_seconds",
-                Some(id),
-                i64::try_from(shinu::USAGE_SAMPLE_SECS).unwrap_or(30),
-            )?;
+        events.push(state::UsageEvent {
+            project: project.as_str(),
+            kind: "disk_mib_hour",
+            space: Some(*id),
+            amount: i64::try_from(*disk_mib).unwrap_or(i64::MAX),
+        });
+        if *running {
+            events.push(state::UsageEvent {
+                project: project.as_str(),
+                kind: "vm_seconds",
+                space: Some(*id),
+                amount: i64::try_from(shinu::USAGE_SAMPLE_SECS).unwrap_or(30),
+            });
         }
     }
+    state::record_usage_batch(&connection, &events)?;
     Ok(())
 }
 
@@ -4415,6 +4573,7 @@ fn handle(ctx: &Ctx<'_>, req: Req, project: &str) -> shinu::Result<Value> {
             dry_run,
         } => gc(ctx, project, free_below, dry_run),
         Req::Usage { from, to } => {
+            ctx.api_usage.flush(ctx.db)?;
             let connection = lock_db(ctx.db);
             state::usage_summary(&connection, project, from, to)
         }
@@ -7555,7 +7714,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         };
         match handle(ctx, req, project) {
             Ok(value) => {
-                record_usage(ctx.db, project, "api_call", None, 1)?;
+                ctx.api_usage.record(project);
                 http::respond(&mut stream, 200, &value)?;
             }
             Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
@@ -7596,7 +7755,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             session,
         ) {
             Ok(()) => {
-                record_usage(ctx.db, project, "api_call", None, 1)?;
+                ctx.api_usage.record(project);
             }
             Err(error) => {
                 respond_error(&mut stream, http::status_for(&error), &error)?;
@@ -7638,7 +7797,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         let _ = reader.take();
         match result {
             Ok(bytes) => {
-                record_usage(ctx.db, project, "api_call", None, 1)?;
+                ctx.api_usage.record(project);
                 http::respond(&mut stream, 200, &json!({ "path": path, "bytes": bytes }))?;
             }
             Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
@@ -7664,7 +7823,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         };
         match pull_file(&mut stream, &target, &path) {
             Ok(()) => {
-                record_usage(ctx.db, project, "api_call", None, 1)?;
+                ctx.api_usage.record(project);
             }
             Err(PullFailure::BeforeResponse(error)) => {
                 respond_error(&mut stream, http::status_for(&error), &error)?;
@@ -7697,7 +7856,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
         let _ = reader.take();
         respond_vnc_start(&mut stream)?;
         stream_vnc(&mut stream, vsock)?;
-        record_usage(ctx.db, project, "api_call", None, 1)?;
+        ctx.api_usage.record(project);
         return Ok(());
     }
     if let Endpoint::Proxy { space, port, path } = &endpoint {
@@ -7755,7 +7914,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
             return Ok(());
         }
         match relay_proxy_response(&mut stream, &mut child, &request.method) {
-            Ok(()) => record_usage(ctx.db, project, "api_call", None, 1)?,
+            Ok(()) => ctx.api_usage.record(project),
             Err(failure) => {
                 let before_response = matches!(&failure, ProxyRelayFailure::BeforeResponse(_));
                 let error = proxy_bridge_error(space, *port, failure);
@@ -7780,7 +7939,7 @@ fn serve_connection(mut stream: TcpStream, ctx: &Ctx<'_>) -> shinu::Result<()> {
     };
     match handle(ctx, req, project) {
         Ok(value) => {
-            record_usage(ctx.db, project, "api_call", None, 1)?;
+            ctx.api_usage.record(project);
             http::respond(&mut stream, status, &value)?;
         }
         Err(error) => respond_error(&mut stream, http::status_for(&error), &error)?,
@@ -9066,6 +9225,7 @@ esac
             rate: test_rate(),
             register_rate: test_register_rate(),
             registry,
+            api_usage: Arc::new(super::ApiUsageBuffer::new()),
             jobs: None,
             admin_token: None,
         }
@@ -10690,6 +10850,7 @@ esac
             rate: &rate,
             register_rate: test_register_rate(),
             registry: &registry,
+            api_usage: Arc::new(super::ApiUsageBuffer::new()),
             jobs: None,
             admin_token: None,
         };
@@ -11099,6 +11260,7 @@ esac
             rate: &rate,
             register_rate: &register_rate,
             registry: &registry,
+            api_usage: Arc::new(super::ApiUsageBuffer::new()),
             jobs: None,
             admin_token: None,
         };
@@ -12520,6 +12682,7 @@ esac
             rate: test_rate(),
             register_rate: test_register_rate(),
             registry,
+            api_usage: Arc::new(super::ApiUsageBuffer::new()),
             jobs: None,
             admin_token: None,
         }
@@ -12958,6 +13121,119 @@ esac
         .unwrap();
         let listing = handle(&ctx, Req::Ls, "project-a").unwrap();
         assert_eq!(listing["ckpts"][0]["consistency"], "application");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn api_calls_buffer_in_memory_and_flush_before_usage_query() {
+        let root = test_root("api-usage-buffer-http");
+        let token = shinu::token::mint().expect("mint token");
+        shinu::token::store(
+            &root,
+            &[shinu::token::Token {
+                hash: shinu::token::hash(&token),
+                project: "project-a".into(),
+                created_at: Utc::now(),
+            }],
+        )
+        .expect("store token");
+        let db = test_db(&root);
+        let (vm_cfg, net_cfg) = test_configs();
+        let registry = registry();
+        let ctx = daemon_ctx(&root, &db, &vm_cfg, &net_cfg, &registry);
+
+        let limits_req = format!(
+            "GET /v1/limits HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        let first = serve_raw(&ctx, &limits_req);
+        assert!(first.starts_with("HTTP/1.1 200 "), "got {first}");
+        let second = serve_raw(&ctx, &limits_req);
+        assert!(second.starts_with("HTTP/1.1 200 "), "got {second}");
+
+        // Neither read-only HTTP request wrote api_call synchronously to SQLite.
+        let persisted_before: i64 = db
+            .lock()
+            .expect("lock db")
+            .query_row(
+                "SELECT COALESCE(SUM(amount), 0) FROM usage_events WHERE project = 'project-a' AND kind = 'api_call'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query usage_events");
+        assert_eq!(persisted_before, 0);
+
+        // Req::Usage flushes buffered counts before querying usage_summary.
+        let usage = handle(
+            &ctx,
+            Req::Usage {
+                from: None,
+                to: None,
+            },
+            "project-a",
+        )
+        .expect("usage summary");
+        assert_eq!(usage["api_calls"], 2);
+
+        let persisted_after: i64 = db
+            .lock()
+            .expect("lock db")
+            .query_row(
+                "SELECT COALESCE(SUM(amount), 0) FROM usage_events WHERE project = 'project-a' AND kind = 'api_call'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query usage_events");
+        assert_eq!(persisted_after, 2);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn api_usage_flusher_persists_periodically_and_on_shutdown() {
+        let root = test_root("api-usage-flusher");
+        let db = Arc::new(test_db(&root));
+        let buffer = Arc::new(super::ApiUsageBuffer::new());
+        let flusher = super::ApiUsageFlusher::spawn(
+            Arc::clone(&db),
+            Arc::clone(&buffer),
+            Duration::from_millis(25),
+        );
+
+        buffer.record("project-a");
+        buffer.record("project-a");
+        buffer.record("project-b");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let count: i64 = db
+                .lock()
+                .expect("lock db")
+                .query_row(
+                    "SELECT COALESCE(SUM(amount), 0) FROM usage_events WHERE project = 'project-a' AND kind = 'api_call'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("query periodic flush");
+            if count == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for periodic api_call flush"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Record another call and drop the flusher immediately to verify shutdown flush.
+        buffer.record("project-a");
+        drop(flusher);
+
+        let conn = db.lock().expect("lock db");
+        let summary_a = state::usage_summary(&conn, "project-a", None, None).unwrap();
+        let summary_b = state::usage_summary(&conn, "project-b", None, None).unwrap();
+        assert_eq!(summary_a["api_calls"], 3);
+        assert_eq!(summary_b["api_calls"], 1);
+        drop(conn);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -373,7 +373,9 @@ pub fn open(root: &Path) -> Result<Connection> {
     let path = root.join("shinu.db");
     let conn = Connection::open(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    )?;
     restrict_sqlite_sidecars(root)?;
     init_schema(&conn)?;
     // Schema writes can create -shm after the WAL pragma, so tighten
@@ -1373,6 +1375,14 @@ pub fn purge_expired_sessions(conn: &Connection) -> Result<usize> {
     Ok(conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageEvent<'a> {
+    pub project: &'a str,
+    pub kind: &'a str,
+    pub space: Option<Uuid>,
+    pub amount: i64,
+}
+
 pub fn record_usage(
     conn: &Connection,
     project: &str,
@@ -1384,6 +1394,30 @@ pub fn record_usage(
         "INSERT INTO usage_events (project, kind, space, amount, \"at\") VALUES (?1, ?2, ?3, ?4, ?5)",
         params![project, kind, space.map(|id| id.to_string()), amount, Utc::now().timestamp()],
     )?;
+    Ok(())
+}
+
+pub fn record_usage_batch(conn: &Connection, events: &[UsageEvent<'_>]) -> Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now().timestamp();
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut statement = tx.prepare(
+            "INSERT INTO usage_events (project, kind, space, amount, \"at\") VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for event in events {
+            statement.execute(params![
+                event.project,
+                event.kind,
+                event.space.map(|id| id.to_string()),
+                event.amount,
+                now,
+            ])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2441,6 +2475,75 @@ mod db_tests {
         assert_eq!(count_spaces(&conn, "alpha").unwrap(), 1);
         assert_eq!(count_spaces(&conn, "other").unwrap(), 1);
         assert_eq!(count_spaces(&conn, "missing").unwrap(), 0);
+    }
+
+    #[test]
+    fn open_sets_wal_normal_sync_and_foreign_keys() {
+        let root = root();
+        let conn = open(&root).unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(synchronous, 1, "expected PRAGMA synchronous=NORMAL (1)");
+        assert_eq!(foreign_keys, 1, "expected PRAGMA foreign_keys=ON (1)");
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn record_usage_batch_inserts_all_events_atomically() {
+        let conn = db();
+        record_usage_batch(&conn, &[]).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        let space_a = Uuid::new_v4();
+        let space_b = Uuid::new_v4();
+        let events = [
+            UsageEvent {
+                project: "alpha",
+                kind: "disk_mib_hour",
+                space: Some(space_a),
+                amount: 128,
+            },
+            UsageEvent {
+                project: "alpha",
+                kind: "vm_seconds",
+                space: Some(space_a),
+                amount: 30,
+            },
+            UsageEvent {
+                project: "alpha",
+                kind: "api_call",
+                space: None,
+                amount: 7,
+            },
+            UsageEvent {
+                project: "beta",
+                kind: "disk_mib_hour",
+                space: Some(space_b),
+                amount: 64,
+            },
+        ];
+        record_usage_batch(&conn, &events).unwrap();
+
+        let alpha = usage_summary(&conn, "alpha", None, None).unwrap();
+        assert_eq!(alpha["disk_mib_samples"], 128);
+        assert_eq!(alpha["vm_seconds"], 30);
+        assert_eq!(alpha["api_calls"], 7);
+        let beta = usage_summary(&conn, "beta", None, None).unwrap();
+        assert_eq!(beta["disk_mib_samples"], 64);
+        assert_eq!(beta["vm_seconds"], 0);
+        assert_eq!(beta["api_calls"], 0);
     }
 
     #[test]

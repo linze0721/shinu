@@ -3,6 +3,7 @@
 use shinu_core::{Image, ReadySpec};
 use shinu_vm::{NetConfig, VmConfig, vm};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -72,7 +73,7 @@ impl Guest {
         std::fs::write(&config, "{}").unwrap();
         let child = Command::new(root.join("firecracker"))
             .arg(&config)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -96,7 +97,14 @@ impl Guest {
         let dir = shinu_core::vm_dir(&root, id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(vm::jail_root(&root, id)).unwrap();
-        std::os::unix::fs::symlink("/usr/bin/yes", root.join("firecracker")).unwrap();
+        let fake_firecracker = root.join("firecracker");
+        std::fs::write(
+            &fake_firecracker,
+            "#!/bin/sh\ntrap 'exit 0' TERM INT\nread -r _\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_firecracker, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
         let child = Self::spawn_vm(&root, &dir);
         let nonce = Uuid::new_v4().to_string();
         std::fs::write(dir.join("snapshot-worker-nonce"), &nonce).unwrap();

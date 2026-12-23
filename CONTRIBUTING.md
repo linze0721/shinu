@@ -11,15 +11,16 @@ cargo build --release
 
 ## Local gates
 
-Before opening a pull request, run all three gates:
+The workspace Rust toolchain (`rustc`, `rustfmt`, and `clippy`) is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) so local checks match CI. Before opening a pull request, run the local gates:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets
+cargo fmt --all --check
+RUSTFLAGS="-D warnings" cargo clippy --all-targets --workspace
 cargo test --workspace
+cargo +1.91 check --workspace
 ```
 
-The suite currently contains 314 tests across 20 suites (see [`AGENTS.md`](AGENTS.md), Testing & QA). CI runs the same gates on pushes and pull requests; see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+The suite currently contains 314 tests across 20 suites (see [`AGENTS.md`](AGENTS.md), Testing & QA). CI runs the same gates on pushes and pull requests (including the Rust `1.91` MSRV check); see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ## Host requirements
 

@@ -62,6 +62,7 @@ too_long_first_doc_paragraph = { level = "allow", priority = 0 } # 13 hits
 format_push_string = { level = "allow", priority = 0 } # 12 hits
 use_self = { level = "allow", priority = 0 } # 11 hits
 option_option = { level = "allow", priority = 0 } # 10 hits
+assert_is_empty = { level = "allow", priority = 0 } # 10 hits
 
 # These patterns are deliberate in the daemon and command clients.
 exit = { level = "allow", priority = 0 }

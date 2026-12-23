@@ -37,6 +37,7 @@ const APP_HTML: &str = include_str!("../console/index.html");
 const APP_CSS: &str = include_str!("../console/app.css");
 const APP_JS: &str = include_str!("../console/app.js");
 const SESSION_COOKIE: &str = "shinu_session";
+const PROXY_SANDBOX_CSP: &str = "sandbox allow-scripts allow-forms allow-popups";
 const SESSION_DEFAULT_DAYS: i64 = 7;
 const SESSION_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const REGISTER_REQUESTS_PER_HOUR: usize = 5;
@@ -6685,11 +6686,16 @@ fn proxy_response_header_is_filtered(
 ) -> bool {
     proxy_is_filtered(header, connection_tokens)
         || is_reserved_session_set_cookie(header)
+        || header.name.eq_ignore_ascii_case("Content-Security-Policy")
+        || header
+            .name
+            .eq_ignore_ascii_case("Content-Security-Policy-Report-Only")
+        || header.name.eq_ignore_ascii_case("X-Content-Type-Options")
         || header.name.eq_ignore_ascii_case("Content-Length") && matches!(body, ProxyBody::Close)
 }
 
 fn write_proxy_response_head(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     response: &ProxyResponseHead,
     body: &ProxyBody,
 ) -> std::io::Result<()> {
@@ -6704,6 +6710,8 @@ fn write_proxy_response_head(
     if matches!(body, ProxyBody::Chunked) {
         stream.write_all(b"Transfer-Encoding: chunked\r\n")?;
     }
+    write!(stream, "Content-Security-Policy: {PROXY_SANDBOX_CSP}\r\n")?;
+    stream.write_all(b"X-Content-Type-Options: nosniff\r\n")?;
     stream.write_all(b"Connection: close\r\n\r\n")?;
     stream.flush()
 }
@@ -10456,6 +10464,221 @@ esac
             &connection_tokens,
             &body,
         ));
+    }
+
+    #[test]
+    fn proxy_response_filters_guest_csp_and_nosniff_headers() {
+        let body = super::ProxyBody::Length(0);
+        let connection_tokens: Vec<String> = Vec::new();
+        for (name, value) in [
+            ("Content-Security-Policy", "default-src * 'unsafe-inline'"),
+            ("content-security-policy", "sandbox allow-same-origin"),
+            ("Content-Security-Policy-Report-Only", "default-src 'self'"),
+            ("x-content-type-options", "sniff"),
+        ] {
+            let header = super::proxy_header(name, value);
+            assert!(
+                super::proxy_response_header_is_filtered(&header, &connection_tokens, &body),
+                "expected {name} to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn write_proxy_response_head_enforces_sandbox_csp_across_framings() {
+        let cases = [
+            (
+                "length-delimited",
+                super::ProxyBody::Length(5),
+                vec![
+                    super::proxy_header("Content-Type", "text/html; charset=utf-8"),
+                    super::proxy_header("Content-Length", "5"),
+                    super::proxy_header("Content-Security-Policy", "sandbox allow-same-origin"),
+                    super::proxy_header("Content-Security-Policy-Report-Only", "default-src *"),
+                    super::proxy_header("X-Content-Type-Options", "custom"),
+                    super::proxy_header("Set-Cookie", "shinu_session=evil; Path=/"),
+                    super::proxy_header("Set-Cookie", "guest_pref=1; Path=/"),
+                ],
+                Some("Content-Length: 5\r\n"),
+                false,
+            ),
+            (
+                "chunked",
+                super::ProxyBody::Chunked,
+                vec![
+                    super::proxy_header("Content-Type", "text/html"),
+                    super::proxy_header("Transfer-Encoding", "chunked"),
+                    super::proxy_header("content-security-policy", "default-src *"),
+                ],
+                None,
+                true,
+            ),
+            (
+                "close-delimited",
+                super::ProxyBody::Close,
+                vec![
+                    super::proxy_header("Content-Type", "text/html"),
+                    super::proxy_header("Content-Length", "999"),
+                    super::proxy_header("Content-Security-Policy", "sandbox allow-same-origin"),
+                ],
+                None,
+                false,
+            ),
+            (
+                "bodyless",
+                super::ProxyBody::None,
+                vec![super::proxy_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'",
+                )],
+                None,
+                false,
+            ),
+        ];
+
+        for (label, body, headers, expected_length, expect_chunked) in cases {
+            let response = super::ProxyResponseHead {
+                status_line: "HTTP/1.1 200 OK".into(),
+                status: 200,
+                headers,
+            };
+            let mut raw = Vec::new();
+            super::write_proxy_response_head(&mut raw, &response, &body)
+                .expect("write proxy response head");
+            let text = String::from_utf8(raw).expect("valid UTF-8 response head");
+            let lines: Vec<&str> = text.split("\r\n").collect();
+
+            let csp_headers: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|line| {
+                    line.to_ascii_lowercase()
+                        .starts_with("content-security-policy:")
+                })
+                .collect();
+            assert_eq!(
+                csp_headers,
+                vec![format!("Content-Security-Policy: {}", super::PROXY_SANDBOX_CSP).as_str()],
+                "{label}: expected single daemon-enforced sandbox CSP"
+            );
+            assert!(
+                !csp_headers[0]
+                    .to_ascii_lowercase()
+                    .contains("allow-same-origin"),
+                "{label}: sandbox CSP must never include allow-same-origin"
+            );
+            assert!(
+                !text
+                    .to_ascii_lowercase()
+                    .contains("content-security-policy-report-only:"),
+                "{label}: guest report-only CSP must be stripped"
+            );
+
+            let nosniff_headers: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|line| {
+                    line.to_ascii_lowercase()
+                        .starts_with("x-content-type-options:")
+                })
+                .collect();
+            assert_eq!(
+                nosniff_headers,
+                vec!["X-Content-Type-Options: nosniff"],
+                "{label}: expected single X-Content-Type-Options: nosniff"
+            );
+
+            assert!(
+                !text.contains("shinu_session="),
+                "{label}: reserved session cookie must remain stripped"
+            );
+            assert!(
+                text.ends_with("Connection: close\r\n\r\n"),
+                "{label}: response head must terminate with Connection: close"
+            );
+            if let Some(length_line) = expected_length {
+                assert!(text.contains(length_line), "{label}: missing {length_line}");
+            } else {
+                assert!(
+                    !text.to_ascii_lowercase().contains("content-length:"),
+                    "{label}: unexpected Content-Length header"
+                );
+            }
+            assert_eq!(
+                text.contains("Transfer-Encoding: chunked\r\n"),
+                expect_chunked,
+                "{label}: Transfer-Encoding mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_proxy_response_enforces_sandbox_csp_and_preserves_bodies() {
+        let cases = [
+            (
+                "length-delimited",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: sandbox allow-same-origin\r\nContent-Length: 14\r\n\r\n<h1>hello</h1>",
+                "<h1>hello</h1>",
+            ),
+            (
+                "chunked",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nContent-Security-Policy: default-src *\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            ),
+            (
+                "close-delimited",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy-Report-Only: default-src *\r\n\r\nclose-body",
+                "close-body",
+            ),
+        ];
+
+        for (label, guest_raw, expected_body) in cases {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let client_handle = std::thread::spawn(move || {
+                let mut client = std::net::TcpStream::connect(addr).expect("connect loopback");
+                let mut received = Vec::new();
+                std::io::Read::read_to_end(&mut client, &mut received)
+                    .expect("read relayed response");
+                received
+            });
+
+            let (mut server_stream, _) = listener.accept().expect("accept loopback");
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "printf '%s' \"$1\"", "--", guest_raw])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn mock guest response");
+
+            super::relay_proxy_response(&mut server_stream, &mut child, "GET")
+                .unwrap_or_else(|error| panic!("{label}: relay failed: {error:?}"));
+            drop(server_stream);
+
+            let received = client_handle.join().expect("join client");
+            let received_text = String::from_utf8(received).expect("UTF-8 response");
+            let (head, body) = received_text
+                .split_once("\r\n\r\n")
+                .expect("HTTP header/body separator");
+
+            assert!(
+                head.contains(&format!(
+                    "Content-Security-Policy: {}",
+                    super::PROXY_SANDBOX_CSP
+                )),
+                "{label}: missing sandbox CSP in {head}"
+            );
+            assert!(
+                !head.to_ascii_lowercase().contains("allow-same-origin"),
+                "{label}: allow-same-origin must not appear in {head}"
+            );
+            assert!(
+                head.contains("X-Content-Type-Options: nosniff"),
+                "{label}: missing nosniff in {head}"
+            );
+            assert_eq!(body, expected_body, "{label}: body mismatch");
+        }
     }
 
     #[test]

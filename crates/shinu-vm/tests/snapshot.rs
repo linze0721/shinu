@@ -294,6 +294,19 @@ fn public_capture_thaws_and_refuses_success_after_every_failure() {
     }
 }
 
+fn run_with_etxtbsy_retry(command: &mut Command) -> std::process::Output {
+    for _ in 0..20 {
+        match command.output() {
+            Ok(output) => return output,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("failed to spawn test command: {error}"),
+        }
+    }
+    command.output().unwrap()
+}
+
 #[test]
 fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
     const CHILD: &str = "SHINU_SNAPSHOT_FALLBACK_CHILD";
@@ -326,7 +339,8 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
             )
             .unwrap();
             std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let output = Command::new(executable)
+            let mut command = Command::new(executable);
+            command
                 .args([
                     "--exact",
                     "missing_or_failed_worker_falls_back_to_ssh_and_requires_success",
@@ -337,9 +351,8 @@ fn missing_or_failed_worker_falls_back_to_ssh_and_requires_success() {
                 .env(
                     "PATH",
                     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-                )
-                .output()
-                .unwrap();
+                );
+            let output = run_with_etxtbsy_retry(&mut command);
             assert!(
                 output.status.success(),
                 "{} {}",

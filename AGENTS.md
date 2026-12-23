@@ -122,12 +122,15 @@ Runtime layout (`crates/shinu-core/src/lib.rs:359-374` `init_layout`):
 
 ## Development Commands
 
+The workspace toolchain version (`rustfmt` and `clippy` included) is pinned in `rust-toolchain.toml` so local runs match CI.
+
 ```sh
-cargo build                          # debug build
-cargo build --release                # release build expected by packaging/install.sh
-cargo test --workspace               # run full cargo workspace test suite (321 tests across 20 suites)
-cargo clippy --all-targets           # check for lint issues against workspace posture
-cargo fmt --check                    # check formatting
+cargo build                                                      # debug build
+cargo build --release                                            # release build expected by packaging/install.sh
+cargo fmt --all --check                                          # check formatting
+RUSTFLAGS="-D warnings" cargo clippy --all-targets --workspace   # check for lint issues against workspace posture
+cargo test --workspace                                           # run full cargo workspace test suite (321 tests across 20 suites)
+cargo +1.91 check --workspace                                    # verify MSRV (rust-version = "1.91") compatibility
 ```
 
 ### Compiler Lints Baseline
